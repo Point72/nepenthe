@@ -61,18 +61,18 @@ jobs:
           persist-credentials: false
 
       - name: Setup Python
-        uses: actions-ext/python/setup@c7ef9cbf13bc854a8d1422e9f8c6ee7a7ce1b911
+        uses: actions-ext/python/setup@d8fa97566b70553350d6745e8b0a62db2e3c9cae
         with:
           version: ${{ matrix.python }}
 
       - name: Setup Rust
-        uses: actions-ext/rust/setup@10df15e12bbd1cc1cf48089f2e232349f98c74e7
+        uses: actions-ext/rust/setup@af6343171cd1a86c4183da96de7eb96e15599662
 
       # `make develop` compiles these from source otherwise, ~10 minutes a run.
       # These are the prebuilt binaries; the Makefile skips its own install when
       # they are already on PATH.
       - name: Install cargo tools
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91  # v2.87.31
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c  # v2.90.8
         with:
           tool: cargo-nextest,cargo-llvm-cov
 
@@ -117,7 +117,7 @@ jobs:
         if: always() && matrix.target == 'native'
 
       - name: Publish test results
-        uses: EnricoMi/publish-unit-test-result-action@7622c5bf3d112a72ab4fa3951c2aa5723d8ab92d  # v2.25.0
+        uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f  # v2.26.0
         with:
           files: '**/junit.xml'
         if: matrix.name == 'ubuntu-24.04'
@@ -194,13 +194,13 @@ jobs:
         if: matrix.target == 'native' && runner.os != 'Linux'
 
       - name: Test wheel
-        uses: actions-ext/python/test-wheel@c7ef9cbf13bc854a8d1422e9f8c6ee7a7ce1b911
+        uses: actions-ext/python/test-wheel@d8fa97566b70553350d6745e8b0a62db2e3c9cae
         with:
           module: nepenthe
         if: matrix.target == 'native' && runner.os == 'Linux'
 
       - name: Test source distribution
-        uses: actions-ext/python/test-sdist@c7ef9cbf13bc854a8d1422e9f8c6ee7a7ce1b911
+        uses: actions-ext/python/test-sdist@d8fa97566b70553350d6745e8b0a62db2e3c9cae
         with:
           module: nepenthe
         if: matrix.name == 'ubuntu-24.04'
