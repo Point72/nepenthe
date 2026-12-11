@@ -1043,7 +1043,7 @@ overlay = { conda = ["polars>=1"], pip = ["rich", "httpx2>=0.27"] }
         let config_with = |patches: &str| {
             std::fs::write(
                 &pyproject,
-                format!("[tool.nepenthe.run]\nenvironment = \"myenv\"\nregistry = \"file:///srv/nepenthe\"\npatches = \"{patches}\"\n"),
+                format!("[tool.nepenthe.run]\nenvironment = \"myenv\"\nregistry = \"file:///srv/nepenthe\"\npatches = '{patches}'\n"),
             )
             .unwrap();
             RunConfig::from_pyproject(&pyproject).unwrap().patches
@@ -1052,10 +1052,8 @@ overlay = { conda = ["polars>=1"], pip = ["rich", "httpx2>=0.27"] }
             config_with("patches.yaml"),
             PatchChoice::File(dir.join("patches.yaml").display().to_string())
         );
-        assert_eq!(
-            config_with("/srv/p.yaml"),
-            PatchChoice::File("/srv/p.yaml".to_string())
-        );
+        let absolute = std::env::temp_dir().join("p.yaml").display().to_string();
+        assert_eq!(config_with(&absolute), PatchChoice::File(absolute.clone()));
         assert_eq!(
             config_with("s3://bucket/p.yaml"),
             PatchChoice::File("s3://bucket/p.yaml".to_string())

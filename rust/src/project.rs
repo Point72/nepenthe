@@ -682,11 +682,9 @@ example-package = "example-conda-package"
             project.patch_choice(),
             PatchChoice::File(project.root.join("patches.yaml").display().to_string())
         );
-        let project = read_stanza("patches-abs", "patches = \"/srv/p.yaml\"\n");
-        assert_eq!(
-            project.patch_choice(),
-            PatchChoice::File("/srv/p.yaml".to_string())
-        );
+        let absolute = std::env::temp_dir().join("p.yaml").display().to_string();
+        let project = read_stanza("patches-abs", &format!("patches = '{absolute}'\n"));
+        assert_eq!(project.patch_choice(), PatchChoice::File(absolute));
         let project = read_stanza("patches-file-url", "patches = \"file:///srv/p.yaml\"\n");
         assert_eq!(
             project.patch_choice(),

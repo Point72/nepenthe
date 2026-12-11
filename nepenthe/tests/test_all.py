@@ -309,7 +309,7 @@ def test_create_warns_when_registry_default_is_unavailable(tmp_path, empty_relea
 def test_sync_reports_patches(tmp_path, empty_release, failing_patches, capfd):
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text(
-        f'[tool.nepenthe]\nenvironment = "app"\nregistry = "file://{empty_release}"\nprefix = "env"\npatches = "{failing_patches.name}"\n'
+        f"[tool.nepenthe]\nenvironment = 'app'\nregistry = 'file://{empty_release}'\nprefix = 'env'\npatches = '{failing_patches.name}'\n"
     )
     summary = nepenthe.sync(str(pyproject))
     assert [f["id"] for f in summary["patches"]["failed"]] == ["add-meteorjson"]
