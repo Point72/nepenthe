@@ -22,6 +22,10 @@ use rattler_lock::LockFile;
 use rattler_shell::activation::{ActivationVariables, Activator, PathModificationBehavior};
 use rattler_shell::shell::ShellEnum;
 
+use crate::patch::{
+    load_patch_choice, patch_for_install, BaseInfo, CandidateSource, PatchChoice, PatchError,
+    PatchReport, PrefixPatchRecord,
+};
 use crate::registry::{Coordinates, Label, Registry, RegistryError};
 
 /// Errors raised by the install side.
@@ -43,6 +47,8 @@ pub enum InstallError {
     /// The prefix does not look like an environment (no `conda-meta`) and the
     /// removal was not forced.
     NotAnEnvironment(String),
+    /// Loading or applying a patch set failed.
+    Patch(PatchError),
 }
 
 impl fmt::Display for InstallError {
@@ -58,6 +64,7 @@ impl fmt::Display for InstallError {
                 f,
                 "{p} does not look like an environment (no conda-meta); pass --force to remove anyway"
             ),
+            InstallError::Patch(e) => write!(f, "{e}"),
         }
     }
 }
@@ -67,6 +74,7 @@ impl std::error::Error for InstallError {
         match self {
             InstallError::Registry(e) => Some(e),
             InstallError::Io(e) => Some(e),
+            InstallError::Patch(e) => Some(e),
             _ => None,
         }
     }
@@ -75,6 +83,12 @@ impl std::error::Error for InstallError {
 impl From<RegistryError> for InstallError {
     fn from(e: RegistryError) -> Self {
         InstallError::Registry(e)
+    }
+}
+
+impl From<PatchError> for InstallError {
+    fn from(e: PatchError) -> Self {
+        InstallError::Patch(e)
     }
 }
 
@@ -97,7 +111,7 @@ pub struct PackageId {
 }
 
 impl PackageId {
-    fn from_record(record: &RepoDataRecord) -> Self {
+    pub(crate) fn from_record(record: &RepoDataRecord) -> Self {
         let pr = &record.package_record;
         Self {
             name: pr.name.as_normalized().to_string(),
@@ -196,6 +210,31 @@ impl InstallDiff {
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
     }
+
+    /// One line per difference, as `nepenthe diff-versions` prints them:
+    /// `+ name ver`, `- name ver`, and `~ name old -> new`. A change of build
+    /// only reads `~ name ver (old-build -> new-build)`.
+    pub fn version_lines(&self) -> Vec<String> {
+        let added = self
+            .added
+            .iter()
+            .map(|p| format!("+ {} {}", p.name, p.version));
+        let removed = self
+            .removed
+            .iter()
+            .map(|p| format!("- {} {}", p.name, p.version));
+        let changed = self.changed.iter().map(|(from, to)| {
+            if from.version == to.version {
+                format!(
+                    "~ {} {} ({} -> {})",
+                    from.name, from.version, from.build, to.build
+                )
+            } else {
+                format!("~ {} {} -> {}", from.name, from.version, to.version)
+            }
+        });
+        added.chain(removed).chain(changed).collect()
+    }
 }
 
 /// Compute the diff between a `desired` package set (from a lock) and an
@@ -250,21 +289,24 @@ pub struct PrefixStatus {
     pub exists: bool,
     /// The installed package set, sorted.
     pub packages: Vec<PackageId>,
+    /// The patches the install applied, when it applied a patch set.
+    pub patches: Option<PrefixPatchRecord>,
 }
 
-/// Report the install status of `prefix`: whether it exists and what it
-/// contains.
+/// Report the install status of `prefix`: whether it exists, what it
+/// contains, and which patches it was installed with.
 pub fn status(prefix: &Path) -> Result<PrefixStatus, InstallError> {
     let exists = prefix.join("conda-meta").is_dir();
-    let packages = if exists {
-        prefix_packages(prefix)?
+    let (packages, patches) = if exists {
+        (prefix_packages(prefix)?, PrefixPatchRecord::read(prefix)?)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     Ok(PrefixStatus {
         prefix: prefix.to_path_buf(),
         exists,
         packages,
+        patches,
     })
 }
 
@@ -328,6 +370,9 @@ pub struct InstallSummary {
     pub platform: String,
     /// The package set installed (from the lock).
     pub packages: Vec<PackageId>,
+    /// What applying a patch set did, when one was applied, or the warning
+    /// that the registry default was skipped.
+    pub patches: Option<PatchReport>,
 }
 
 /// Whether a package's `post-link` / `pre-unlink` scripts run when it is linked
@@ -596,6 +641,7 @@ async fn install_records_into(
         environment: environment.to_string(),
         platform: platform.to_string(),
         packages,
+        patches: None,
     })
 }
 
@@ -619,7 +665,16 @@ pub async fn create(
     prefix: &Path,
     link_scripts: LinkScripts,
 ) -> Result<InstallSummary, InstallError> {
-    create_with_activation_script(registry, coords, label, prefix, link_scripts, true).await
+    create_with_activation_script(
+        registry,
+        coords,
+        label,
+        prefix,
+        link_scripts,
+        true,
+        &PatchChoice::RegistryDefault,
+    )
+    .await
 }
 
 pub async fn create_with_activation_script(
@@ -629,6 +684,7 @@ pub async fn create_with_activation_script(
     prefix: &Path,
     link_scripts: LinkScripts,
     activation_script: bool,
+    patches: &PatchChoice,
 ) -> Result<InstallSummary, InstallError> {
     create_relocated(
         registry,
@@ -638,13 +694,17 @@ pub async fn create_with_activation_script(
         None,
         link_scripts,
         activation_script,
+        patches,
     )
     .await
 }
 
 /// Like [`create`], but patch hardcoded paths for `target_prefix` (when set)
 /// rather than `prefix`, so the installed tree can be moved there, e.g. into
-/// an image. `prefix` must not already hold an environment.
+/// an image. `prefix` must not already hold an environment. The lock is
+/// patched with `patches` before installing; failed entries are reported in
+/// the summary and the prefix record rather than failing the install.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_relocated(
     registry: &Registry,
     coords: &Coordinates,
@@ -653,12 +713,32 @@ pub async fn create_relocated(
     target_prefix: Option<&Path>,
     link_scripts: LinkScripts,
     activation_script: bool,
+    patches: &PatchChoice,
 ) -> Result<InstallSummary, InstallError> {
     let release = registry.resolve(coords, label)?;
     let exact_label = Label::parse(&release.version);
-    let bytes = registry.pull(coords, &exact_label)?;
+    let base_bytes = registry.pull(coords, &exact_label)?;
+    let (loaded, unavailable) = load_patch_choice(patches, Some(registry))?;
+    let base = BaseInfo {
+        environment: coords.environment.clone(),
+        version: Some(release.version.clone()),
+        variant: coords.variant.clone(),
+    };
+    let (bytes, patched) = patch_for_install(
+        base_bytes.clone(),
+        &coords.environment,
+        &coords.platform,
+        &base,
+        loaded.as_ref(),
+        || {
+            let (channels, settings) =
+                crate::run::base_channels(registry, coords, &exact_label, &base_bytes);
+            CandidateSource::Channels { channels, settings }
+        },
+    )
+    .await?;
     let lock = parse_lock(&bytes)?;
-    let summary = install_lock_into(
+    let mut summary = install_lock_into(
         &lock,
         &coords.environment,
         &coords.platform,
@@ -677,7 +757,109 @@ pub async fn create_relocated(
         prefix,
         activation_script,
     )?;
+    record_patches(prefix, patched, &mut summary)?;
+    if let Some(warning) = unavailable {
+        summary
+            .patches
+            .get_or_insert_with(PatchReport::default)
+            .warnings
+            .push(warning);
+    }
     Ok(summary)
+}
+
+/// Patch a bare lock file before installing it. With no registry,
+/// `RegistryDefault` applies nothing. An unresolved set takes candidates from
+/// the channels of the lock's manifest band, else from its own `channels`.
+pub(crate) async fn patch_lock_file(
+    lock_bytes: Vec<u8>,
+    environment: &str,
+    platform: &str,
+    variant: Option<&str>,
+    patches: &PatchChoice,
+) -> Result<(Vec<u8>, Option<(PrefixPatchRecord, PatchReport)>), InstallError> {
+    let (loaded, _) = load_patch_choice(patches, None)?;
+    let base = BaseInfo {
+        environment: environment.to_string(),
+        version: None,
+        variant: variant.map(str::to_string),
+    };
+    let channels = || {
+        let (channels, settings) = crate::run::lock_channels(&lock_bytes).unwrap_or_else(|| {
+            let file = loaded.as_ref().map(|l| l.file.channels.clone());
+            (file.unwrap_or_default(), Default::default())
+        });
+        CandidateSource::Channels { channels, settings }
+    };
+    Ok(patch_for_install(
+        lock_bytes.clone(),
+        environment,
+        platform,
+        &base,
+        loaded.as_ref(),
+        channels,
+    )
+    .await?)
+}
+
+/// Install the `environment`/`platform` of a bare lock file into `prefix`:
+/// patch it with `patches`, link its packages (for `target_prefix` when set,
+/// as [`create_relocated`] does), and write the hooks of its embedded manifest.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_from_lock(
+    lock_bytes: Vec<u8>,
+    environment: &str,
+    platform: &str,
+    python: Option<&str>,
+    variant: Option<&str>,
+    prefix: &Path,
+    target_prefix: Option<&Path>,
+    link_scripts: LinkScripts,
+    activation_script: bool,
+    patches: &PatchChoice,
+) -> Result<InstallSummary, InstallError> {
+    let (bytes, patched) =
+        patch_lock_file(lock_bytes, environment, platform, variant, patches).await?;
+    let lock = parse_lock(&bytes)?;
+    let mut summary = install_lock_into(
+        &lock,
+        environment,
+        platform,
+        prefix,
+        target_prefix,
+        link_scripts,
+        activation_script,
+    )
+    .await?;
+    write_hooks_from_lock_with_activation_script(
+        &bytes,
+        environment,
+        platform,
+        python,
+        variant,
+        None,
+        prefix,
+        activation_script,
+    )?;
+    record_patches(prefix, patched, &mut summary)?;
+    Ok(summary)
+}
+
+/// Store what patching did in `prefix` and `summary`. Without a patch set,
+/// a record left by an earlier install is removed.
+pub(crate) fn record_patches(
+    prefix: &Path,
+    patched: Option<(PrefixPatchRecord, PatchReport)>,
+    summary: &mut InstallSummary,
+) -> Result<(), InstallError> {
+    match patched {
+        Some((record, report)) => {
+            record.write(prefix)?;
+            summary.patches = Some(report);
+        }
+        None => PrefixPatchRecord::remove(prefix)?,
+    }
+    Ok(())
 }
 
 fn write_registry_hooks(
@@ -828,7 +1010,26 @@ pub(crate) fn write_hooks_from_lock_with_activation_script(
     prefix: &Path,
     activation_script: bool,
 ) -> Result<(), InstallError> {
-    let activation = crate::embed::extract_manifest(lock_bytes)
+    let activation = lock_activation(lock_bytes, environment, python, variant);
+    set_activation_script(
+        prefix,
+        environment,
+        version,
+        platform,
+        &activation,
+        activation_script,
+    )
+}
+
+/// The activation hooks of the manifest embedded in `lock_bytes`. Best-effort;
+/// a lock without a recoverable manifest has no hooks.
+fn lock_activation(
+    lock_bytes: &[u8],
+    environment: &str,
+    python: Option<&str>,
+    variant: Option<&str>,
+) -> crate::manifest::Activation {
+    crate::embed::extract_manifest(lock_bytes)
         .ok()
         .flatten()
         .and_then(|yaml| crate::manifest::Manifest::from_yaml_str(&yaml).ok())
@@ -842,15 +1043,20 @@ pub(crate) fn write_hooks_from_lock_with_activation_script(
                 .ok()
                 .map(|resolved| resolved.activation)
         })
-        .unwrap_or_default();
-    set_activation_script(
-        prefix,
-        environment,
-        version,
-        platform,
-        &activation,
-        activation_script,
-    )
+        .unwrap_or_default()
+}
+
+/// The variables a bare lock's activation hook exports: nepenthe's identity
+/// (without a version), then the embedded manifest's `activation.env`.
+pub(crate) fn lock_activation_env(
+    lock_bytes: &[u8],
+    environment: &str,
+    platform: &str,
+    python: Option<&str>,
+    variant: Option<&str>,
+) -> Vec<(String, String)> {
+    let activation = lock_activation(lock_bytes, environment, python, variant);
+    activation_env(environment, None, platform, &activation)
 }
 
 /// Materialize an environment's [activation hooks](crate::manifest::Activation)
@@ -1705,6 +1911,29 @@ mod tests {
     }
 
     #[test]
+    fn version_lines_show_builds_only_for_build_changes() {
+        let desired = vec![
+            pkg("numpy", "2.2.0", "h0"),
+            pkg("orjson", "3.13.0", "py311h2387b85_1"),
+            pkg("ruff", "0.6.0", "h2"),
+        ];
+        let installed = vec![
+            pkg("numpy", "2.1.0", "h0"),
+            pkg("orjson", "3.13.0", "py311h6b0c994_0"),
+            pkg("pip", "24.0", "h3"),
+        ];
+        assert_eq!(
+            diff_packages(&desired, &installed).version_lines(),
+            [
+                "+ ruff 0.6.0",
+                "- pip 24.0",
+                "~ numpy 2.1.0 -> 2.2.0",
+                "~ orjson 3.13.0 (py311h6b0c994_0 -> py311h2387b85_1)",
+            ]
+        );
+    }
+
+    #[test]
     fn diff_detects_version_change() {
         let desired = vec![pkg("numpy", "2.2.0", "h0")];
         let installed = vec![pkg("numpy", "2.1.0", "h0")];
@@ -1991,6 +2220,7 @@ mod tests {
             Some(target),
             LinkScripts::Skip,
             true,
+            &PatchChoice::RegistryDefault,
         )
         .await
         .unwrap();

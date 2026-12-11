@@ -15,6 +15,7 @@
 //! - [`pack`] — air-gapped bundles: pack a lock's packages, install offline
 //! - [`producer`] — build orchestration: manifest → solve → locks → publish
 //! - [`project`] — consumer `pyproject.toml` integration: sync + dependency check
+//! - [`patch`] — patch file model and `applies-to` matching for frozen locks
 //! - [`run`] — run a command in a base environment plus a conda overlay
 //! - [`name_map`] — PyPI ↔ conda package-name mapping (grayskull-derived)
 //! - [`cli`] — the `nepenthe` command-line interface (shared by all binaries)
@@ -30,6 +31,7 @@ pub mod manifest;
 pub mod name_map;
 pub mod net;
 pub mod pack;
+pub mod patch;
 pub mod producer;
 pub mod project;
 pub mod registry;

@@ -1,7 +1,7 @@
 # Building Images
 
-`nepenthe image build` installs a published environment and packages it into an
-Apptainer/SIF image by default, or an OCI/Docker image for Kubernetes and
+`nepenthe image build` installs a published environment or a local lock file and
+packages it into an Apptainer/SIF image by default, or an OCI/Docker image for Kubernetes and
 container registries. Installation does not require conda.
 
 ## Building a SIF
@@ -38,6 +38,28 @@ nepenthe image build app --registry file:///srv/nepenthe --python 3.11 \
 
 Use a self-contained image to transfer the environment between hosts. Use
 `--lazy` for local runs that share an installed environment.
+
+### From a lock file
+
+Pass `--lock` instead of `--registry` to build from a local lock file, such as
+one written by [`nepenthe patch`](Patching#patch-and-publish-a-release):
+
+```bash
+nepenthe image build --lock app-patched.lock --output app.sif
+```
+
+The environment name defaults to the lock's only environment. The image's
+`org.nepenthe.label` is the file's stem (`app-patched` here). `--python` and
+`--variant` select the lock's activation hooks and the patch entries that
+apply.
+
+### Patches
+
+`image build` applies the registry's default [patch set](Patching) when it has
+one, like [`create`](Install#create). `--patches <path-or-url>` applies another
+patch file instead, and `--no-patches` applies none. A `--lock` build has no
+registry default. A patched image is a full rebuild from the patched lock, for
+both SIF and OCI.
 
 ## What "self-contained" means
 
@@ -164,7 +186,9 @@ default).
 
 The image includes provenance labels (`org.nepenthe.environment`,
 `org.nepenthe.platform`, `org.nepenthe.label`), inspectable with
-`apptainer inspect app.sif`.
+`apptainer inspect app.sif`. When at least one patch entry was applied, the
+image is also labeled `org.nepenthe.patches` with the patch set's content
+address.
 
 ## Requirements
 

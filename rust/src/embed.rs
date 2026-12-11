@@ -31,6 +31,9 @@ use flate2::Compression;
 /// The full comment prefix for an embedded, gzip+base64-encoded manifest.
 pub const MANIFEST_BAND_PREFIX: &str = "# nepenthe:manifest+gzip+b64://";
 
+/// The full comment prefix for an embedded, gzip+base64-encoded patches record.
+pub const PATCHES_BAND_PREFIX: &str = "# nepenthe:patches+gzip+b64://";
+
 /// The common prefix of every nepenthe comment band line, used when stripping.
 const BAND_LINE_PREFIX: &str = "# nepenthe:";
 
@@ -67,28 +70,22 @@ impl std::error::Error for EmbedError {
     }
 }
 
-/// Encode a manifest YAML string into a single lockfile comment-band line
-/// (without a trailing newline).
-pub fn encode_manifest_band(manifest_yaml: &str) -> Result<String, EmbedError> {
+/// Encode `text` into a single comment-band line starting with `prefix`
+/// (without a trailing newline): gzip, then base64.
+fn encode_band(prefix: &str, text: &str) -> Result<String, EmbedError> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
     encoder
-        .write_all(manifest_yaml.as_bytes())
+        .write_all(text.as_bytes())
         .map_err(EmbedError::Compression)?;
     let compressed = encoder.finish().map_err(EmbedError::Compression)?;
-    Ok(format!(
-        "{MANIFEST_BAND_PREFIX}{}",
-        BASE64_STANDARD.encode(compressed)
-    ))
+    Ok(format!("{prefix}{}", BASE64_STANDARD.encode(compressed)))
 }
 
-/// Decode a manifest from a single comment-band line (the line must start with
-/// [`MANIFEST_BAND_PREFIX`]).
-fn decode_manifest_band(line: &str) -> Result<String, EmbedError> {
+/// Decode the payload of a comment-band line (the line should start with
+/// `prefix`).
+fn decode_band(prefix: &str, line: &str) -> Result<String, EmbedError> {
     let payload = line.trim_end();
-    let payload = payload
-        .strip_prefix(MANIFEST_BAND_PREFIX)
-        .unwrap_or(payload)
-        .trim();
+    let payload = payload.strip_prefix(prefix).unwrap_or(payload).trim();
     let compressed = BASE64_STANDARD
         .decode(payload)
         .map_err(EmbedError::Base64)?;
@@ -102,28 +99,105 @@ fn decode_manifest_band(line: &str) -> Result<String, EmbedError> {
         .map_err(EmbedError::Utf8)
 }
 
+/// Encode a manifest YAML string into a single lockfile comment-band line
+/// (without a trailing newline).
+pub fn encode_manifest_band(manifest_yaml: &str) -> Result<String, EmbedError> {
+    encode_band(MANIFEST_BAND_PREFIX, manifest_yaml)
+}
+
+/// Decode a manifest from a single comment-band line (the line must start with
+/// [`MANIFEST_BAND_PREFIX`]).
+#[cfg(test)]
+fn decode_manifest_band(line: &str) -> Result<String, EmbedError> {
+    decode_band(MANIFEST_BAND_PREFIX, line)
+}
+
+/// Find the first line starting with `prefix` and return it with leading
+/// whitespace trimmed.
+fn find_band_line<'a>(lock_text: &'a str, prefix: &str) -> Option<&'a str> {
+    lock_text
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with(prefix))
+}
+
+/// Remove every line starting with `prefix`, leaving other lines untouched.
+fn remove_band_lines(lock_text: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(lock_text.len());
+    for line in lock_text.lines() {
+        if line.trim_start().starts_with(prefix) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Place `manifest_line` then `patches_line` ahead of `rest`, replacing any
+/// existing line for either prefix.
+fn assemble(manifest_line: Option<&str>, patches_line: Option<&str>, rest: &str) -> String {
+    let mut out = String::with_capacity(rest.len() + 256);
+    for line in [manifest_line, patches_line].into_iter().flatten() {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_band(lock_bytes: &[u8], prefix: &str) -> Result<Option<String>, EmbedError> {
+    let text = match std::str::from_utf8(lock_bytes) {
+        Ok(text) => text,
+        Err(_) => return Ok(None),
+    };
+    match find_band_line(text, prefix) {
+        Some(line) => decode_band(prefix, line).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Band `manifest_yaml` onto rendered `lock_text`: prepend the manifest comment
-/// line. Any existing nepenthe band is replaced, so re-banding is idempotent.
+/// line. An existing manifest band is replaced, so re-banding is idempotent;
+/// other nepenthe bands (such as patches) are kept.
 pub fn embed_manifest(lock_text: &str, manifest_yaml: &str) -> Result<String, EmbedError> {
     let band = encode_manifest_band(manifest_yaml)?;
-    let clean = strip_band_str(lock_text);
-    Ok(format!("{band}\n{clean}"))
+    let patches = find_band_line(lock_text, PATCHES_BAND_PREFIX);
+    let rest = remove_band_lines(
+        &remove_band_lines(lock_text, MANIFEST_BAND_PREFIX),
+        PATCHES_BAND_PREFIX,
+    );
+    Ok(assemble(Some(&band), patches, &rest))
+}
+
+/// Band `patches_yaml` onto `lock_text`: the patches comment line goes after
+/// the manifest line, if any. An existing patches band is replaced; other
+/// nepenthe bands are kept.
+pub fn embed_patches(lock_text: &str, patches_yaml: &str) -> Result<String, EmbedError> {
+    let band = encode_band(PATCHES_BAND_PREFIX, patches_yaml)?;
+    let manifest = find_band_line(lock_text, MANIFEST_BAND_PREFIX);
+    let rest = remove_band_lines(
+        &remove_band_lines(lock_text, MANIFEST_BAND_PREFIX),
+        PATCHES_BAND_PREFIX,
+    );
+    Ok(assemble(manifest, Some(&band), &rest))
 }
 
 /// Extract and decode the manifest embedded in `lock_bytes`, if any. Returns
 /// `Ok(None)` when no nepenthe manifest band is present.
 pub fn extract_manifest(lock_bytes: &[u8]) -> Result<Option<String>, EmbedError> {
-    let text = match std::str::from_utf8(lock_bytes) {
-        Ok(text) => text,
-        Err(_) => return Ok(None),
-    };
-    match text
-        .lines()
-        .find(|line| line.trim_start().starts_with(MANIFEST_BAND_PREFIX))
-    {
-        Some(line) => decode_manifest_band(line.trim_start()).map(Some),
-        None => Ok(None),
-    }
+    extract_band(lock_bytes, MANIFEST_BAND_PREFIX)
+}
+
+/// The raw manifest band line of `lock_bytes`, if any, without decoding it.
+pub(crate) fn manifest_band_line(lock_bytes: &[u8]) -> Option<&str> {
+    find_band_line(std::str::from_utf8(lock_bytes).ok()?, MANIFEST_BAND_PREFIX)
+}
+
+/// Extract and decode the patches record embedded in `lock_bytes`, if any.
+/// Returns `Ok(None)` when no patches band is present.
+pub fn extract_patches(lock_bytes: &[u8]) -> Result<Option<String>, EmbedError> {
+    extract_band(lock_bytes, PATCHES_BAND_PREFIX)
 }
 
 /// Remove any nepenthe comment-band lines from `lock_bytes`, returning clean
@@ -206,5 +280,76 @@ mod tests {
         assert_eq!(extract_manifest(LOCK.as_bytes()).unwrap(), None);
         // Non-UTF8 input is tolerated (no band, no error).
         assert_eq!(extract_manifest(&[0xff, 0xfe, 0x00]).unwrap(), None);
+    }
+
+    const PATCHES: &str = "applied:\n- id: fix-a\n";
+
+    #[test]
+    fn embed_patches_keeps_manifest_band() {
+        let with_manifest = embed_manifest(LOCK, MANIFEST).unwrap();
+        let both = embed_patches(&with_manifest, PATCHES).unwrap();
+        assert_eq!(
+            extract_manifest(both.as_bytes()).unwrap().as_deref(),
+            Some(MANIFEST)
+        );
+        assert_eq!(
+            extract_patches(both.as_bytes()).unwrap().as_deref(),
+            Some(PATCHES)
+        );
+        let lines: Vec<&str> = both.lines().collect();
+        assert!(lines[0].starts_with(MANIFEST_BAND_PREFIX));
+        assert!(lines[1].starts_with(PATCHES_BAND_PREFIX));
+        assert!(both.contains("version: 7"));
+    }
+
+    #[test]
+    fn embed_manifest_keeps_patches_band() {
+        let with_patches = embed_patches(LOCK, PATCHES).unwrap();
+        let both = embed_manifest(&with_patches, MANIFEST).unwrap();
+        assert_eq!(
+            extract_manifest(both.as_bytes()).unwrap().as_deref(),
+            Some(MANIFEST)
+        );
+        assert_eq!(
+            extract_patches(both.as_bytes()).unwrap().as_deref(),
+            Some(PATCHES)
+        );
+        let lines: Vec<&str> = both.lines().collect();
+        assert!(lines[0].starts_with(MANIFEST_BAND_PREFIX));
+        assert!(lines[1].starts_with(PATCHES_BAND_PREFIX));
+    }
+
+    #[test]
+    fn re_embedding_patches_replaces_only_patches_band() {
+        let once = embed_manifest(LOCK, MANIFEST).unwrap();
+        let once = embed_patches(&once, PATCHES).unwrap();
+        let twice = embed_patches(&once, "applied: []\n").unwrap();
+        let count = |prefix: &str| twice.lines().filter(|l| l.starts_with(prefix)).count();
+        assert_eq!(count(PATCHES_BAND_PREFIX), 1);
+        assert_eq!(count(MANIFEST_BAND_PREFIX), 1);
+        assert_eq!(
+            extract_patches(twice.as_bytes()).unwrap().as_deref(),
+            Some("applied: []\n")
+        );
+        assert_eq!(
+            extract_manifest(twice.as_bytes()).unwrap().as_deref(),
+            Some(MANIFEST)
+        );
+    }
+
+    #[test]
+    fn strip_band_removes_both() {
+        let banded = embed_manifest(LOCK, MANIFEST).unwrap();
+        let banded = embed_patches(&banded, PATCHES).unwrap();
+        let clean = strip_band(banded.as_bytes());
+        assert_eq!(std::str::from_utf8(&clean).unwrap(), LOCK);
+        assert_eq!(extract_manifest(&clean).unwrap(), None);
+        assert_eq!(extract_patches(&clean).unwrap(), None);
+    }
+
+    #[test]
+    fn extract_patches_returns_none_without_a_band() {
+        assert_eq!(extract_patches(LOCK.as_bytes()).unwrap(), None);
+        assert_eq!(extract_patches(&[0xff, 0xfe, 0x00]).unwrap(), None);
     }
 }

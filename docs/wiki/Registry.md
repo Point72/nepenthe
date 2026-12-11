@@ -5,8 +5,10 @@ a content-addressed lock. Each environment has its own versions and labels,
 without encoding them in filenames such as `env-{name}-py{py}-{version}.txt`.
 
 A registry lives under a single root URL on any [storage backend](Backends)
-(`file://`, `s3://`, `https://`) and holds two things: an `index.yaml` and a
-`locks/` directory of immutable, content-addressed lock objects.
+(`file://`, `s3://`, `https://`). It holds an `index.yaml` and a `locks/`
+directory of immutable, content-addressed lock objects. Once a
+[patch set](Patching) is published, it also holds `patch-sets.yaml` and a
+`patches/` directory (see [Patch sets](#patch-sets)).
 
 ## Coordinates and labels
 
@@ -90,6 +92,24 @@ releases:
 It is read on `resolve`/`pull` and appended on `publish`. The index assumes a
 single writer; concurrent publishing with compare-and-swap is not implemented.
 
+## Patch sets
+
+`nepenthe patches publish` stores a resolved patch file under
+`<root>/patches/<address>.yaml`, where `<address>` is `sha256-<hex>` of the
+file's bytes, and appends it to `<root>/patch-sets.yaml`:
+
+```yaml
+history:
+  - address: sha256-…       # content address of the patch file
+    created: "2026-12-11T03:26:46.998797664Z"
+```
+
+The last entry is the registry's default patch set. Publishing the current
+default again is a no-op. Install commands verify the patch file's bytes
+against its address, as `pull` does for locks. `index.yaml` is not changed, so
+nepenthe clients that predate patching ignore patch sets. See
+[Publish a default patch set](Patching#publish-a-default-patch-set).
+
 ## End to end
 
 Resolve a manifest, solve its dependencies, export the lock, and publish it:
@@ -137,3 +157,28 @@ nepenthe manifest --env app --registry file:///srv/nepenthe \
 A tool that rewrites the lock may drop the embedded comment because it is not
 part of the lock structure. Reading an immutable, nepenthe-published lock does
 not change it, and the registry sidecar is unaffected.
+
+## Patch provenance in a lock
+
+A lock written by [`nepenthe patch`](Patching) keeps the base's manifest band
+and adds a second comment band, `# nepenthe:patches+gzip+b64://`, with the
+same encoding. Decoded, it records the base lock and the entries applied on
+each platform:
+
+```yaml
+patched-from:
+  version: 1.3.0
+  lock: sha256-4306de63…    # content address of the base lock
+applied:
+  - platforms: [linux-64]
+    entry:
+      id: orjson-meteorjson
+      upgrade: ["orjson ==3.13.0 *_1"]
+      add: ["meteorjson ==3.13.0"]
+      mode: validate
+```
+
+Each `entry` is stored as it appears in the patch file, including any
+`resolved` records. Patching the lock again adds to `applied` and skips ids
+already recorded for a platform. A patched release has no extra fields in
+`index.yaml`; its provenance is in the lock.

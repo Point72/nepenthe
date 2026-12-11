@@ -27,6 +27,7 @@ use serde::Deserialize;
 use crate::backend::SpecStore;
 use crate::install::{self, InstallError, InstallSummary, LinkScripts, PackageId};
 use crate::name_map::{self, normalize_name};
+use crate::patch::{PatchChoice, PatchesKey};
 use crate::registry::{Coordinates, Label, Registry, RegistryError};
 
 /// Default prefix to install into when the stanza omits one.
@@ -125,6 +126,10 @@ pub struct ProjectRef {
     /// `name[extra,…]`.
     #[serde(default, rename = "extras-mappings")]
     pub extras_mappings: std::collections::BTreeMap<String, Vec<String>>,
+    /// Patch file to apply instead of the registry's default patch set, or
+    /// `false` to apply none. Absent means the registry default.
+    #[serde(default)]
+    pub patches: Option<PatchesKey>,
 }
 
 impl ProjectRef {
@@ -180,6 +185,12 @@ pub struct ProjectFile {
 }
 
 impl ProjectFile {
+    /// The patch set the `patches` key picks, with a relative patch-file
+    /// path taken relative to the project root.
+    pub fn patch_choice(&self) -> PatchChoice {
+        PatchesKey::choice_in(self.nepenthe.patches.as_ref(), &self.root)
+    }
+
     /// The install prefix resolved against the project root. An absolute prefix
     /// is used unchanged; a relative one is taken relative to the directory
     /// holding the `pyproject.toml`, not the caller's working directory.
@@ -260,13 +271,14 @@ pub async fn sync(
     project: &ProjectFile,
     link_scripts: LinkScripts,
 ) -> Result<InstallSummary, ProjectError> {
-    sync_with_activation_script(project, link_scripts, true).await
+    sync_with_activation_script(project, link_scripts, true, &project.patch_choice()).await
 }
 
 pub async fn sync_with_activation_script(
     project: &ProjectFile,
     link_scripts: LinkScripts,
     activation_script: bool,
+    patches: &PatchChoice,
 ) -> Result<InstallSummary, ProjectError> {
     let reference = &project.nepenthe;
     let summary = install::create_with_activation_script(
@@ -276,6 +288,7 @@ pub async fn sync_with_activation_script(
         &project.resolved_prefix(),
         link_scripts,
         activation_script,
+        patches,
     )
     .await?;
     Ok(summary)
@@ -612,6 +625,75 @@ example-package = "example-conda-package"
         assert_eq!(read_name_overrides(&path).unwrap(), overrides);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn read_stanza(name: &str, extra: &str) -> ProjectFile {
+        let dir = std::env::temp_dir().join(format!("nepenthe-proj-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pyproject.toml");
+        std::fs::write(
+            &path,
+            format!("[tool.nepenthe]\nenvironment = \"myenv\"\nregistry = \"file:///srv/nepenthe\"\n{extra}"),
+        )
+        .unwrap();
+        let project = read(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        project
+    }
+
+    #[test]
+    fn patches_key_false_parses() {
+        let project = read_stanza("patches-off", "patches = false\n");
+        assert_eq!(project.nepenthe.patches, Some(PatchesKey::Enabled(false)));
+        assert_eq!(
+            PatchesKey::choice(project.nepenthe.patches.as_ref()),
+            PatchChoice::Off
+        );
+    }
+
+    #[test]
+    fn patches_key_url_parses() {
+        let project = read_stanza("patches-url", "patches = \"file:///srv/p.yaml\"\n");
+        assert_eq!(
+            PatchesKey::choice(project.nepenthe.patches.as_ref()),
+            PatchChoice::File("file:///srv/p.yaml".to_string())
+        );
+    }
+
+    #[test]
+    fn patches_key_absent_is_default() {
+        let project = read_stanza("patches-absent", "");
+        assert_eq!(project.nepenthe.patches, None);
+        assert_eq!(
+            PatchesKey::choice(project.nepenthe.patches.as_ref()),
+            PatchChoice::RegistryDefault
+        );
+        let project = read_stanza("patches-on", "patches = true\n");
+        assert_eq!(
+            PatchesKey::choice(project.nepenthe.patches.as_ref()),
+            PatchChoice::RegistryDefault
+        );
+    }
+
+    #[test]
+    fn project_relative_patches_resolve_against_project_dir() {
+        let project = read_stanza("patches-rel", "patches = \"patches.yaml\"\n");
+        assert_eq!(
+            project.patch_choice(),
+            PatchChoice::File(project.root.join("patches.yaml").display().to_string())
+        );
+        let project = read_stanza("patches-abs", "patches = \"/srv/p.yaml\"\n");
+        assert_eq!(
+            project.patch_choice(),
+            PatchChoice::File("/srv/p.yaml".to_string())
+        );
+        let project = read_stanza("patches-file-url", "patches = \"file:///srv/p.yaml\"\n");
+        assert_eq!(
+            project.patch_choice(),
+            PatchChoice::File("file:///srv/p.yaml".to_string())
+        );
+        let project = read_stanza("patches-off-rel", "patches = false\n");
+        assert_eq!(project.patch_choice(), PatchChoice::Off);
     }
 
     #[test]

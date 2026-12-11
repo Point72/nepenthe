@@ -14,8 +14,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use rattler_conda_types::{
-    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, PackageName, ParseStrictness,
-    Platform, Version,
+    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, Matches, PackageName,
+    ParseStrictness, Platform, RepoDataRecord, Version,
 };
 use rattler_repodata_gateway::Gateway;
 use rattler_solve::{resolvo::Solver, ChannelPriority, ExcludeNewer, SolverImpl, SolverTask};
@@ -411,22 +411,24 @@ fn parse_specs(specs: &[String]) -> Result<Vec<MatchSpec>, SolveError> {
         .collect()
 }
 
-/// Solve a [`SolveRequest`] into a [`SolveOutcome`] (package set + provenance).
-///
-/// Fetches repodata for the request's channels (for the target platform plus
-/// `noarch`) and runs the resolvo solver, applying the request's channel
-/// priority and repodata cutoff. `settings` controls how channel names resolve
-/// to URLs — e.g. pointing at an internal Artifactory mirror. This performs
-/// network I/O via the gateway, so it must be awaited inside a tokio runtime.
-pub async fn solve(
-    request: &SolveRequest,
+/// Channels and platform resolved from a request's raw strings.
+struct ChannelSetup {
+    /// Channel URLs after alias/mirror resolution, in priority order.
+    resolved_urls: Vec<String>,
+    channels: Vec<Channel>,
+    platform: Platform,
+}
+
+/// Resolve channel names to URLs via `settings` and parse the target platform.
+fn channel_setup(
+    channels: &[String],
     settings: &ChannelSettings,
-) -> Result<SolveOutcome, SolveError> {
+    platform: &str,
+) -> Result<ChannelSetup, SolveError> {
     let channel_config = ChannelConfig::default_with_root_dir(
         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
     );
-    let resolved_urls: Vec<String> = request
-        .channels
+    let resolved_urls: Vec<String> = channels
         .iter()
         .map(|c| resolve_channel_url(c, settings))
         .collect();
@@ -438,8 +440,94 @@ pub async fn solve(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let platform = Platform::from_str(&request.platform)
-        .map_err(|e| SolveError::Parse(format!("bad platform '{}': {e}", request.platform)))?;
+    let platform = Platform::from_str(platform)
+        .map_err(|e| SolveError::Parse(format!("bad platform '{platform}': {e}")))?;
+
+    Ok(ChannelSetup {
+        resolved_urls,
+        channels,
+        platform,
+    })
+}
+
+/// Parse an RFC3339 repodata cutoff.
+fn parse_cutoff(ts: &str) -> Result<jiff::Timestamp, SolveError> {
+    jiff::Timestamp::from_str(ts)
+        .map_err(|e| SolveError::Parse(format!("bad exclude-newer timestamp '{ts}': {e}")))
+}
+
+fn gateway() -> Result<Gateway, SolveError> {
+    Ok(Gateway::builder()
+        .with_client(crate::net::authenticated_client().map_err(SolveError::Auth)?)
+        .finish())
+}
+
+/// Fetch the records that match any of `specs` from `channels`, without solving.
+///
+/// Queries the gateway non-recursively for `platform` plus `noarch`, so the
+/// result contains candidates from both subdirs. When `exclude_newer` is an
+/// RFC3339 timestamp, records published after it are dropped; records without
+/// a timestamp are kept. This performs network I/O via the gateway, so it must
+/// be awaited inside a tokio runtime.
+pub async fn query_records(
+    channels: &[String],
+    settings: &ChannelSettings,
+    platform: &str,
+    specs: &[String],
+    exclude_newer: Option<&str>,
+) -> Result<Vec<RepoDataRecord>, SolveError> {
+    let setup = channel_setup(channels, settings, platform)?;
+    let specs = parse_specs(specs)?;
+    let cutoff = exclude_newer.map(parse_cutoff).transpose()?;
+
+    let repodata = gateway()?
+        .query(
+            setup.channels,
+            [setup.platform, Platform::NoArch],
+            specs.clone(),
+        )
+        .recursive(false)
+        .execute()
+        .await?;
+
+    Ok(repodata
+        .iter()
+        .flat_map(|rd| rd.iter())
+        .filter(|record| specs.iter().any(|spec| spec.matches(*record)))
+        .filter(|record| match (cutoff, record.package_record.timestamp) {
+            (Some(cutoff), Some(ts)) => ts <= cutoff,
+            _ => true,
+        })
+        .cloned()
+        .collect())
+}
+
+/// Solve a [`SolveRequest`] into a [`SolveOutcome`] (package set + provenance).
+///
+/// Fetches repodata for the request's channels (for the target platform plus
+/// `noarch`) and runs the resolvo solver, applying the request's channel
+/// priority and repodata cutoff. `settings` controls how channel names resolve
+/// to URLs — e.g. pointing at an internal Artifactory mirror. This performs
+/// network I/O via the gateway, so it must be awaited inside a tokio runtime.
+pub async fn solve(
+    request: &SolveRequest,
+    settings: &ChannelSettings,
+) -> Result<SolveOutcome, SolveError> {
+    solve_with_locked(request, settings, &[]).await
+}
+
+/// Like [`solve`], but prefers the versions in `locked` where they still
+/// satisfy the request, so a re-solve changes only what the specs force.
+pub async fn solve_with_locked(
+    request: &SolveRequest,
+    settings: &ChannelSettings,
+    locked: &[RepoDataRecord],
+) -> Result<SolveOutcome, SolveError> {
+    let ChannelSetup {
+        resolved_urls,
+        channels,
+        platform,
+    } = channel_setup(&request.channels, settings, &request.platform)?;
 
     let specs = parse_specs(&request.specs)?;
     let constraints = parse_specs(&request.constraints)?;
@@ -448,17 +536,10 @@ pub async fn solve(
     let exclude_newer = request
         .exclude_newer
         .as_deref()
-        .map(|ts| {
-            jiff::Timestamp::from_str(ts)
-                .map(ExcludeNewer::from_datetime)
-                .map_err(|e| SolveError::Parse(format!("bad exclude-newer timestamp '{ts}': {e}")))
-        })
+        .map(|ts| parse_cutoff(ts).map(ExcludeNewer::from_datetime))
         .transpose()?;
 
-    let gateway = Gateway::builder()
-        .with_client(crate::net::authenticated_client().map_err(SolveError::Auth)?)
-        .finish();
-    let repodata = gateway
+    let repodata = gateway()?
         .query(channels, [platform, Platform::NoArch], specs.clone())
         .recursive(true)
         .execute()
@@ -470,6 +551,7 @@ pub async fn solve(
     task.virtual_packages = vpkgs.clone();
     task.channel_priority = request.channel_priority.into();
     task.exclude_newer = exclude_newer;
+    task.locked_packages = locked.iter().collect();
 
     let solved = Solver.solve(task)?;
 
@@ -560,7 +642,6 @@ pub async fn solve_environment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rattler_conda_types::RepoDataRecord;
 
     /// Trivial smoke test: an empty solve (no available packages, no specs)
     /// returns an empty solution. Proves the rattler solver links and runs
@@ -951,6 +1032,125 @@ environments:
         // provenance is recorded
         assert_eq!(outcome.platform, "linux-64");
         assert_eq!(outcome.channels, ["conda-forge"]);
+    }
+
+    #[ignore = "requires network access to conda channels"]
+    #[tokio::test]
+    async fn query_includes_noarch() {
+        let records = query_records(
+            &["conda-forge".to_string()],
+            &ChannelSettings::default(),
+            "linux-64",
+            &["tzdata".to_string()],
+            None,
+        )
+        .await
+        .expect("query should succeed");
+        assert!(
+            records.iter().any(|r| r.package_record.subdir == "noarch"),
+            "tzdata candidates should include noarch records"
+        );
+        assert!(records
+            .iter()
+            .all(|r| r.package_record.name.as_normalized() == "tzdata"));
+    }
+
+    #[ignore = "requires network access to conda channels"]
+    #[tokio::test]
+    async fn query_respects_exclude_newer() {
+        let channels = ["conda-forge".to_string()];
+        let specs = ["orjson".to_string()];
+        let settings = ChannelSettings::default();
+        let query = |cutoff: Option<&'static str>| {
+            let (channels, specs, settings) = (&channels, &specs, &settings);
+            async move {
+                query_records(channels, settings, "linux-64", specs, cutoff)
+                    .await
+                    .expect("query should succeed")
+            }
+        };
+        let has_3_13_0 = |records: &[RepoDataRecord]| {
+            records
+                .iter()
+                .any(|r| r.package_record.version.to_string() == "3.13.0")
+        };
+
+        let all = query(None).await;
+        assert!(has_3_13_0(&all));
+
+        // 3.13.0 was first published on 2026-10-15, with rebuilds on 2026-12-10.
+        let december = jiff::Timestamp::from_str("2026-12-01T00:00:00Z").unwrap();
+        assert!(all
+            .iter()
+            .any(|r| r.package_record.timestamp.is_some_and(|t| t > december)));
+        let filtered = query(Some("2026-12-01T00:00:00Z")).await;
+        assert!(!filtered.is_empty() && filtered.len() < all.len());
+        assert!(filtered
+            .iter()
+            .all(|r| r.package_record.timestamp.is_none_or(|t| t <= december)));
+
+        let before_release = query(Some("2026-10-01T00:00:00Z")).await;
+        assert!(!before_release.is_empty());
+        assert!(!has_3_13_0(&before_release));
+    }
+
+    #[tokio::test]
+    async fn query_rejects_bad_cutoff() {
+        let err = query_records(
+            &["conda-forge".to_string()],
+            &ChannelSettings::default(),
+            "linux-64",
+            &["orjson".to_string()],
+            Some("yesterday"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SolveError::Parse(_)), "got {err:?}");
+    }
+
+    #[ignore = "requires network access to conda channels"]
+    #[tokio::test]
+    async fn solve_with_locked_prefers_locked() {
+        let settings = ChannelSettings::default();
+        let request = |specs: &[&str]| SolveRequest {
+            channels: vec!["conda-forge".to_string()],
+            platform: "linux-64".to_string(),
+            specs: specs.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let orjson_version = |outcome: &SolveOutcome| {
+            outcome
+                .records
+                .iter()
+                .find(|r| r.package_record.name.as_normalized() == "orjson")
+                .expect("orjson in solution")
+                .package_record
+                .version
+                .to_string()
+        };
+
+        let old = solve(&request(&["python 3.11.*", "orjson <3.11"]), &settings)
+            .await
+            .expect("first solve should succeed");
+        let old_version = orjson_version(&old);
+
+        let fresh = solve(&request(&["python 3.11.*", "orjson"]), &settings)
+            .await
+            .expect("unlocked solve should succeed");
+        assert_ne!(
+            orjson_version(&fresh),
+            old_version,
+            "unlocked solve should pick a newer orjson"
+        );
+
+        let kept = solve_with_locked(
+            &request(&["python 3.11.*", "orjson"]),
+            &settings,
+            &old.records,
+        )
+        .await
+        .expect("locked solve should succeed");
+        assert_eq!(orjson_version(&kept), old_version);
     }
 
     /// Real network solve against a conda mirror, reached two ways: (1) a bare

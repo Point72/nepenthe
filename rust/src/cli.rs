@@ -92,6 +92,11 @@ enum Command {
     Sbom(SbomArgs),
     /// Re-derive a lock's content address to verify its integrity.
     Verify(VerifyArgs),
+    /// Patch a published release or a lock file, and write or publish the result.
+    Patch(PatchArgs),
+    /// Resolve patch files and manage the registry's default patch set.
+    #[command(subcommand)]
+    Patches(PatchesCommand),
     /// Build a container image (SIF or OCI) from a published environment.
     #[command(subcommand)]
     Image(ImageCommand),
@@ -217,6 +222,33 @@ struct CreateArgs {
     /// Write nepenthe's environment identity activation script (on by default).
     #[arg(long, default_value = "on", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
     activation_script: bool,
+    #[command(flatten)]
+    patch_flags: PatchFlags,
+}
+
+/// The `--patches` / `--no-patches` flags of the install commands.
+#[derive(Args)]
+struct PatchFlags {
+    /// Patch file to apply instead of the registry's default patch set: a
+    /// local path or a spec URL.
+    #[arg(long, conflicts_with = "no_patches")]
+    patches: Option<String>,
+    /// Apply no patches, not even the registry's default patch set.
+    #[arg(long)]
+    no_patches: bool,
+}
+
+impl PatchFlags {
+    /// The patch set to apply: the flags' choice, else `config`'s.
+    fn choice(&self, config: crate::patch::PatchChoice) -> crate::patch::PatchChoice {
+        use crate::patch::PatchChoice;
+
+        match (&self.patches, self.no_patches) {
+            (_, true) => PatchChoice::Off,
+            (Some(location), false) => PatchChoice::File(location.clone()),
+            (None, false) => config,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -494,6 +526,8 @@ struct SyncArgs {
     /// Write nepenthe's environment identity activation script (on by default).
     #[arg(long, default_value = "on", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
     activation_script: bool,
+    #[command(flatten)]
+    patch_flags: PatchFlags,
 }
 
 #[derive(Args)]
@@ -543,6 +577,8 @@ struct RunArgs {
     /// Materialize via a copy-on-write clone of the base prefix (reflink FS).
     #[arg(long)]
     clone: bool,
+    #[command(flatten)]
+    patch_flags: PatchFlags,
     /// The command (and arguments) to run, after `--`. Overrides the config's
     /// command when given.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -605,6 +641,8 @@ struct ShellArgs {
     /// Write nepenthe's environment identity activation script (on by default).
     #[arg(long, default_value = "on", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
     activation_script: bool,
+    #[command(flatten)]
+    patch_flags: PatchFlags,
 }
 
 #[derive(Args)]
@@ -654,9 +692,83 @@ struct ComposeArgs {
     output: PathBuf,
 }
 
+#[derive(Args)]
+struct PatchArgs {
+    /// Environment name (with `--lock`, defaults to the lock's only environment).
+    #[arg(required_unless_present = "lock")]
+    env: Option<String>,
+    /// Registry root URL holding the base release.
+    #[arg(long, conflicts_with = "lock", required_unless_present = "lock")]
+    registry: Option<String>,
+    /// Patch a local lock file instead of a published release.
+    #[arg(long)]
+    lock: Option<PathBuf>,
+    /// Platform the label resolves on (defaults to the current platform).
+    /// Every platform of the resolved version is patched.
+    #[arg(long, conflicts_with = "lock")]
+    platform: Option<String>,
+    /// Patch only this python's cells.
+    #[arg(long, conflicts_with = "lock")]
+    python: Option<String>,
+    /// Patch only this variant's cells.
+    #[arg(long, conflicts_with = "lock")]
+    variant: Option<String>,
+    /// Version label of the base release.
+    #[arg(long, default_value = "latest", conflicts_with = "lock")]
+    label: String,
+    /// Patch file to apply: a local path or a spec URL.
+    #[arg(long)]
+    patches: String,
+    /// Write the patched lock here (the base must have exactly one cell).
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Write one `<cell>.lock` per cell into this directory.
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+    /// Publish the patched release under this version (registry base only).
+    #[arg(long, conflicts_with = "lock")]
+    version: Option<String>,
+    /// Print each cell's changes and applied entries without writing anything.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Subcommand)]
+enum PatchesCommand {
+    /// Embed candidate records in a patch file so consumers can apply it offline.
+    Resolve {
+        /// Patch file: a local path or a spec URL.
+        file: String,
+        /// Platform to resolve entries without `applies-to.platform` for (repeatable).
+        #[arg(long = "platform")]
+        platforms: Vec<String>,
+        /// Where to write the resolved patch file.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Resolve a patch file and publish it as the registry's default patch set.
+    Publish {
+        /// Patch file: a local path or a spec URL.
+        file: String,
+        /// Registry root URL.
+        #[arg(long)]
+        registry: String,
+        /// Platform to resolve entries without `applies-to.platform` for (repeatable).
+        #[arg(long = "platform")]
+        platforms: Vec<String>,
+    },
+    /// List the registry's published patch sets; `*` marks the default.
+    Show {
+        /// Registry root URL.
+        #[arg(long)]
+        registry: String,
+    },
+}
+
 #[derive(Subcommand)]
 enum ImageCommand {
-    /// Build a self-contained Apptainer/SIF or OCI image from a published environment.
+    /// Build a self-contained Apptainer/SIF or OCI image from a published
+    /// environment or a local lock file.
     Build(ImageBuildArgs),
 }
 
@@ -671,11 +783,31 @@ enum ImageFormat {
 
 #[derive(Args)]
 struct ImageBuildArgs {
-    #[command(flatten)]
-    coords: Coords,
-    /// Version label to resolve.
-    #[arg(long, default_value = "latest")]
+    /// Environment name. With `--registry` it selects the release to resolve;
+    /// with `--lock` it defaults to the lock's only environment (required when
+    /// the lock declares several).
+    env: Option<String>,
+    /// Registry root URL to resolve and pull the lock from.
+    #[arg(long, conflicts_with = "lock")]
+    registry: Option<String>,
+    /// Build from a local lock file instead of a registry release. The image's
+    /// `org.nepenthe.label` is the file's stem.
+    #[arg(long, conflicts_with = "registry")]
+    lock: Option<PathBuf>,
+    /// Target platform (defaults to the current platform).
+    #[arg(long)]
+    platform: Option<String>,
+    /// Python axis value (e.g. `3.11`), if the environment fans out over python.
+    #[arg(long)]
+    python: Option<String>,
+    /// Variant axis value (e.g. `cpu`/`gpu`), if any.
+    #[arg(long)]
+    variant: Option<String>,
+    /// Version label to resolve, when resolving from a registry.
+    #[arg(long, default_value = "latest", conflicts_with = "lock")]
     label: String,
+    #[command(flatten)]
+    patch_flags: PatchFlags,
     /// Image format to build.
     #[arg(long, value_enum, default_value_t = ImageFormat::Sif)]
     format: ImageFormat,
@@ -839,6 +971,8 @@ async fn run_command(command: Command) -> CliResult {
         Command::License(args) => license(args),
         Command::Sbom(args) => sbom(args),
         Command::Verify(args) => verify(args),
+        Command::Patch(args) => patch(args).await,
+        Command::Patches(command) => patches(command).await,
         Command::Image(ImageCommand::Build(args)) => image_build(args).await,
         Command::Cache(CacheCommand::Clean { all }) => cache_clean(all),
     }
@@ -885,36 +1019,31 @@ async fn create(args: CreateArgs) -> CliResult {
         .clone()
         .unwrap_or_else(|| Platform::current().to_string());
     let link_scripts = install::LinkScripts::from(args.link_scripts);
+    let patches = args
+        .patch_flags
+        .choice(crate::patch::PatchChoice::RegistryDefault);
 
     let summary = if let Some(lock_path) = &args.lock {
         // No registry, no solve: install exactly the packages the lock pins,
         // fetched from their own channel URLs.
         let bytes = std::fs::read(lock_path)?;
-        let lock = install::parse_lock(&bytes)?;
         let environment = match &args.env {
             Some(env) => env.clone(),
-            None => install::sole_environment(&lock)?,
+            None => install::sole_environment(&install::parse_lock(&bytes)?)?,
         };
-        let summary = install::install_lock_with_activation_script(
-            &lock,
-            &environment,
-            &platform,
-            &args.prefix,
-            link_scripts,
-            args.activation_script,
-        )
-        .await?;
-        install::write_hooks_from_lock_with_activation_script(
-            &bytes,
+        install::create_from_lock(
+            bytes,
             &environment,
             &platform,
             args.python.as_deref(),
             args.variant.as_deref(),
-            None,
             &args.prefix,
+            None,
+            link_scripts,
             args.activation_script,
-        )?;
-        summary
+            &patches,
+        )
+        .await?
     } else {
         let registry_url = args
             .registry
@@ -940,10 +1069,12 @@ async fn create(args: CreateArgs) -> CliResult {
             &args.prefix,
             link_scripts,
             args.activation_script,
+            &patches,
         )
         .await?
     };
 
+    print_patch_report(summary.patches.as_ref());
     println!(
         "created {} ({}) at {} — {} packages",
         summary.environment,
@@ -954,14 +1085,49 @@ async fn create(args: CreateArgs) -> CliResult {
     Ok(())
 }
 
+/// Print what applying a patch set did to stderr: the applied entries,
+/// warnings, and failed entries.
+fn print_patch_report(report: Option<&crate::patch::PatchReport>) {
+    for line in report
+        .into_iter()
+        .flat_map(crate::patch::PatchReport::stderr_lines)
+    {
+        eprintln!("{line}");
+    }
+}
+
 fn pull(args: PullArgs) -> CliResult {
     let registry = args.coords.build_registry();
     let coords = args.coords.coordinates();
     let label = Label::parse(&args.label);
     let bytes = registry.pull(&coords, &label)?;
+    note_unpatched(&registry);
     std::fs::write(&args.output, &bytes)?;
     println!("pulled {} bytes to {}", bytes.len(), args.output.display());
     Ok(())
+}
+
+/// Tell the user a lock handed out as published misses the registry's
+/// default patch set.
+fn note_unpatched(registry: &Registry) {
+    if let Some(note) = unpatched_note(registry) {
+        eprintln!("{note}");
+    }
+}
+
+/// The note for [`note_unpatched`]. Best-effort: a registry whose default set
+/// can't be used, or is empty, gets no note.
+fn unpatched_note(registry: &Registry) -> Option<String> {
+    let (set, _) = crate::patch::load_patch_choice(
+        &crate::patch::PatchChoice::RegistryDefault,
+        Some(registry),
+    )
+    .ok()?;
+    let set = set.filter(|set| !set.file.patches.is_empty())?;
+    Some(format!(
+        "note: registry has a default patch set ({}); this lock is unpatched — install commands apply it",
+        set.address
+    ))
 }
 
 fn export(args: ExportArgs) -> CliResult {
@@ -983,7 +1149,9 @@ fn export(args: ExportArgs) -> CliResult {
             coords = coords.with_variant(v.clone());
         }
         let label = Label::parse(&args.label);
-        registry.pull(&coords, &label)?
+        let bytes = registry.pull(&coords, &label)?;
+        note_unpatched(&registry);
+        bytes
     } else {
         return Err("pass --lock <file>, or --registry <url>".into());
     };
@@ -1269,6 +1437,24 @@ fn status(args: StatusArgs) -> CliResult {
     for p in &st.packages {
         println!("  {p}");
     }
+    if let Some(record) = &st.patches {
+        println!("patches: {}", record.patch_set);
+        let applied = if record.applied.is_empty() {
+            "none".to_string()
+        } else {
+            record.applied.join(", ")
+        };
+        println!("  applied: {applied}");
+        if record.failed.is_empty() {
+            println!("  failed: none");
+        }
+        for failed in &record.failed {
+            println!(
+                "  failed: {} on {}: {}",
+                failed.id, failed.platform, failed.reason
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1328,8 +1514,10 @@ async fn sync(args: SyncArgs) -> CliResult {
         &project,
         install::LinkScripts::from(args.link_scripts),
         args.activation_script,
+        &args.patch_flags.choice(project.patch_choice()),
     )
     .await?;
+    print_patch_report(summary.patches.as_ref());
     println!(
         "synced {} ({}) at {} — {} packages",
         summary.environment,
@@ -1422,6 +1610,7 @@ async fn run_env(args: RunArgs) -> CliResult {
     if args.clone {
         config.use_clone = true;
     }
+    config.patches = args.patch_flags.choice(config.patches);
     // A trailing command (after `--`) fully overrides the config's command.
     if !args.command.is_empty() {
         config.command = args.command;
@@ -1538,20 +1727,29 @@ async fn shell(args: ShellArgs) -> CliResult {
     let coords = args.coords.coordinates();
     let label = Label::parse(&args.label);
 
+    let patches = args
+        .patch_flags
+        .choice(crate::patch::PatchChoice::RegistryDefault);
+
     let prefix = match args.prefix {
         Some(p) => p,
-        None => cache_env_prefix(&coords)?,
+        None => {
+            let (loaded, _) = crate::patch::load_patch_choice(&patches, Some(&registry))?;
+            cache_env_prefix(&coords, loaded.as_ref().map(|l| l.address.as_str()))?
+        }
     };
     if !prefix.join("conda-meta").is_dir() {
-        install::create_with_activation_script(
+        let summary = install::create_with_activation_script(
             &registry,
             &coords,
             &label,
             &prefix,
             install::LinkScripts::Skip,
             args.activation_script,
+            &patches,
         )
         .await?;
+        print_patch_report(summary.patches.as_ref());
     } else {
         install::ensure_activation_script(
             &prefix,
@@ -1584,14 +1782,63 @@ async fn shell(args: ShellArgs) -> CliResult {
     Ok(())
 }
 
+/// Where `image build` takes its environment from.
+enum ImageSource {
+    Registry(Registry),
+    /// A local lock's bytes, and the text of its `org.nepenthe.label`.
+    Lock(Vec<u8>, String),
+}
+
 async fn image_build(args: ImageBuildArgs) -> CliResult {
-    let registry = args.coords.build_registry();
-    let coords = args.coords.coordinates();
-    let label = Label::parse(&args.label);
+    let patches = args
+        .patch_flags
+        .choice(crate::patch::PatchChoice::RegistryDefault);
+    let (source, environment) = if let Some(lock_path) = &args.lock {
+        let bytes = std::fs::read(lock_path)?;
+        let environment = match &args.env {
+            Some(env) => env.clone(),
+            None => install::sole_environment(&install::parse_lock(&bytes)?)?,
+        };
+        let label_text = lock_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "lock".to_string());
+        (ImageSource::Lock(bytes, label_text), environment)
+    } else {
+        let registry_url = args
+            .registry
+            .clone()
+            .ok_or("pass --lock <file>, or --registry <url> with an environment name")?;
+        let environment = args
+            .env
+            .clone()
+            .ok_or("pass an environment name to resolve from --registry")?;
+        let registry = Registry::new(SpecStore::new(), registry_url);
+        (ImageSource::Registry(registry), environment)
+    };
+    let platform = args
+        .platform
+        .clone()
+        .unwrap_or_else(|| Platform::current().to_string());
+    let mut coords = Coordinates::new(environment, platform);
+    if let Some(py) = &args.python {
+        coords = coords.with_python(py.clone());
+    }
+    if let Some(v) = &args.variant {
+        coords = coords.with_variant(v.clone());
+    }
     let mut staging = None;
     let (prefix, image_prefix) = match (args.prefix, args.image_prefix) {
         (Some(prefix), image_prefix) => (prefix, image_prefix),
-        (None, None) if args.lazy => (cache_env_prefix(&coords)?, None),
+        (None, None) if args.lazy => match &source {
+            // The lazy cache is keyed by registry coordinates, which a lock lacks.
+            ImageSource::Lock(..) => return Err("`--lazy --lock` needs `--prefix`".into()),
+            ImageSource::Registry(registry) => {
+                let (loaded, _) = crate::patch::load_patch_choice(&patches, Some(registry))?;
+                let address = loaded.as_ref().map(|l| l.address.as_str());
+                (cache_env_prefix(&coords, address)?, None)
+            }
+        },
         (None, image_prefix) => {
             let dir = StagingDir::new(&coords)?;
             let prefix = dir.0.clone();
@@ -1629,24 +1876,49 @@ async fn image_build(args: ImageBuildArgs) -> CliResult {
             crate::image::ImageTarget::Oci { tag }
         }
     };
-    let summary = crate::image::build_with_activation_script(
-        &registry,
-        &coords,
-        &label,
-        &args.base,
-        &prefix,
-        &target,
-        &args.label,
-        args.activation_script,
-        &crate::image::ImageConfig {
-            env: args.image_env,
-            activate: true,
-            user: args.user,
-            prefix: image_prefix,
-        },
-    )
-    .await?;
+    let extra = crate::image::ImageConfig {
+        env: args.image_env,
+        activate: true,
+        user: args.user,
+        prefix: image_prefix,
+        patches: None,
+    };
+    let summary = match &source {
+        ImageSource::Registry(registry) => {
+            crate::image::build_with_activation_script(
+                registry,
+                &coords,
+                &Label::parse(&args.label),
+                &args.base,
+                &prefix,
+                &target,
+                &args.label,
+                args.activation_script,
+                &extra,
+                &patches,
+            )
+            .await?
+        }
+        ImageSource::Lock(bytes, label_text) => {
+            crate::image::build_from_lock(
+                bytes,
+                &coords.environment,
+                &coords.platform,
+                coords.python.as_deref(),
+                coords.variant.as_deref(),
+                &args.base,
+                &prefix,
+                &target,
+                label_text,
+                args.activation_script,
+                &extra,
+                &patches,
+            )
+            .await?
+        }
+    };
     drop(staging);
+    print_patch_report(summary.patches.as_ref());
     eprintln!(
         "built image for {} ({}) at {} → {}",
         coords.environment,
@@ -1662,7 +1934,7 @@ struct StagingDir(PathBuf);
 
 impl StagingDir {
     fn new(coords: &Coordinates) -> Result<Self, Box<dyn std::error::Error>> {
-        let cached = cache_env_prefix(coords)?;
+        let cached = cache_env_prefix(coords, None)?;
         let name = cached
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1744,14 +2016,8 @@ fn diff_versions(args: DiffVersionsArgs) -> CliResult {
         return Ok(());
     }
     println!("{env}: {} → {} ({platform})", args.from, args.to);
-    for p in &d.added {
-        println!("+ {} {}", p.name, p.version);
-    }
-    for p in &d.removed {
-        println!("- {} {}", p.name, p.version);
-    }
-    for (from, to) in &d.changed {
-        println!("~ {} {} -> {}", from.name, from.version, to.version);
+    for line in d.version_lines() {
+        println!("{line}");
     }
     Ok(())
 }
@@ -1798,6 +2064,141 @@ async fn compose(args: ComposeArgs) -> CliResult {
     Ok(())
 }
 
+async fn patch(args: PatchArgs) -> CliResult {
+    use crate::patch::{self, PatchTarget};
+
+    if !args.dry_run && args.output.is_none() && args.output_dir.is_none() && args.version.is_none()
+    {
+        return Err("pass --output, --output-dir, --version, or --dry-run".into());
+    }
+    let file = patch::load_patch_file(&args.patches)?;
+
+    let target = match (&args.lock, &args.registry) {
+        (Some(path), _) => PatchTarget::Lock {
+            bytes: std::fs::read(path)?,
+            environment: args.env.clone(),
+        },
+        (None, Some(url)) => PatchTarget::Release {
+            registry: Registry::new(SpecStore::new(), url.clone()),
+            environment: args.env.clone().ok_or("pass an environment")?,
+            label: Label::parse(&args.label),
+            platform: args
+                .platform
+                .clone()
+                .unwrap_or_else(|| Platform::current().to_string()),
+            python: args.python.clone(),
+            variant: args.variant.clone(),
+        },
+        (None, None) => return Err("pass --registry or --lock".into()),
+    };
+    let patched = patch::patch_target(target, &file).await?;
+
+    let report = patched.report();
+    if let Some(line) = report.summary_line() {
+        eprintln!("{line}");
+    }
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+
+    if args.dry_run {
+        for (stem, lock) in &patched.cells {
+            println!("{stem}");
+            let base = patched.base_lock(stem)?;
+            for (platform, diff) in patch::lock_diff(&patched.environment, &base, &lock.bytes)? {
+                println!("  {platform}");
+                if diff.is_empty() {
+                    println!("    no changes");
+                }
+                for line in diff.version_lines() {
+                    println!("    {line}");
+                }
+                for applied in lock
+                    .report
+                    .applied
+                    .iter()
+                    .filter(|a| a.platform == platform)
+                {
+                    println!("    applied {} ({})", applied.id, applied.mode);
+                }
+            }
+        }
+        return Ok(());
+    }
+    patched.ensure_applied()?;
+
+    if let Some(path) = &args.output {
+        if patched.cells.len() != 1 {
+            return Err(format!(
+                "--output needs exactly one cell, but {} has {}; use --output-dir",
+                patched.target,
+                patched.cells.len()
+            )
+            .into());
+        }
+        patched.write_output(path)?;
+        println!("wrote {}", path.display());
+    }
+    if let Some(dir) = &args.output_dir {
+        for path in patched.write_output_dir(dir)? {
+            println!("wrote {}", path.display());
+        }
+    }
+    if let Some(new_version) = &args.version {
+        for release in patched.publish(new_version)? {
+            println!(
+                "published {} {} on {} → {}",
+                release.environment, release.version, release.platform, release.lock
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn patches(command: PatchesCommand) -> CliResult {
+    use crate::patch::resolve_patch_file;
+    use crate::solve::ChannelSettings;
+
+    match command {
+        PatchesCommand::Resolve {
+            file,
+            platforms,
+            output,
+        } => {
+            let file = crate::patch::load_patch_file(&file)?;
+            let resolved =
+                resolve_patch_file(&file, &ChannelSettings::default(), &platforms).await?;
+            std::fs::write(&output, resolved.to_yaml()?)?;
+            println!("wrote {}", output.display());
+        }
+        PatchesCommand::Publish {
+            file,
+            registry,
+            platforms,
+        } => {
+            let file = crate::patch::load_patch_file(&file)?;
+            let resolved =
+                resolve_patch_file(&file, &ChannelSettings::default(), &platforms).await?;
+            resolved.validate_for_consumer()?;
+            let registry = Registry::new(SpecStore::new(), registry);
+            let entry = registry.publish_patch_set(resolved.to_yaml()?.as_bytes())?;
+            println!("{}", entry.address);
+        }
+        PatchesCommand::Show { registry } => {
+            let history = Registry::new(SpecStore::new(), registry).patch_set_history()?;
+            if history.is_empty() {
+                println!("no patch sets published");
+            }
+            let default = history.len().saturating_sub(1);
+            for (i, entry) in history.iter().enumerate() {
+                let mark = if i == default { '*' } else { ' ' };
+                println!("{mark} {} {}", entry.address, entry.created);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Recover an environment's manifest YAML from a lock file's embedded band, or
 /// from a registry release (band then sidecar). Shared by `manifest` and `try`.
 fn recover_manifest_yaml(
@@ -1839,8 +2240,12 @@ fn recover_manifest_yaml(
     String::from_utf8(bytes).map_err(|e| format!("manifest is not valid UTF-8: {e}").into())
 }
 
-/// A cache prefix for a published environment, keyed by its coordinates.
-fn cache_env_prefix(coords: &Coordinates) -> Result<PathBuf, Box<dyn std::error::Error>> {
+/// A cache prefix for a published environment, keyed by its coordinates and
+/// the address of the patch set it is installed with.
+fn cache_env_prefix(
+    coords: &Coordinates,
+    patch_set: Option<&str>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let cache = rattler_cache::default_cache_dir().map_err(|e| e.to_string())?;
     let mut name = format!("{}-{}", coords.environment, coords.platform);
     if let Some(py) = &coords.python {
@@ -1849,6 +2254,11 @@ fn cache_env_prefix(coords: &Coordinates) -> Result<PathBuf, Box<dyn std::error:
     if let Some(variant) = &coords.variant {
         name.push('-');
         name.push_str(variant);
+    }
+    if let Some(address) = patch_set {
+        let hex = address.strip_prefix("sha256-").unwrap_or(address);
+        name.push_str("-p");
+        name.push_str(hex.get(..12).unwrap_or(hex));
     }
     Ok(cache.join("nepenthe-env").join(name))
 }
@@ -1876,6 +2286,80 @@ fn cache_clean(all: bool) -> CliResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PATCH_BASE_LOCK: &str = "version: 7\nplatforms:\n- name: linux-64\nenvironments:\n  app:\n    channels:\n    - url: https://example.com/conda-forge\n    packages:\n      linux-64:\n      - conda: https://example.com/conda-forge/linux-64/orjson-3.11.4-py311_0.conda\n      - conda: https://example.com/conda-forge/linux-64/python-3.11.9-h_cp311.conda\n      - conda: https://example.com/conda-forge/linux-64/python_abi-3.11-4_cp311.conda\npackages:\n- conda: https://example.com/conda-forge/linux-64/orjson-3.11.4-py311_0.conda\n  depends:\n  - python_abi 3.11.* *_cp311\n- conda: https://example.com/conda-forge/linux-64/python-3.11.9-h_cp311.conda\n  build_number: 0\n- conda: https://example.com/conda-forge/linux-64/python_abi-3.11-4_cp311.conda\n  build_number: 0\n";
+
+    const PATCH_RESOLVED: &str = "channels:\n- conda-forge\npatches:\n- id: orjson-meteorjson\n  upgrade:\n  - orjson ==3.13.0\n  mode: validate\n  exclude-newer: 2026-12-10T00:00:00Z\n  resolved:\n    linux-64:\n    - build: py311_1\n      build_number: 0\n      depends:\n      - python_abi 3.11.* *_cp311\n      name: orjson\n      subdir: linux-64\n      version: 3.13.0\n      fn: orjson-3.13.0-py311_1.conda\n      url: https://example.com/conda-forge/linux-64/orjson-3.13.0-py311_1.conda\n      channel: https://example.com/conda-forge\n";
+
+    #[test]
+    fn unpatched_note_only_for_a_nonempty_default() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("nepenthe-cli-note-{nonce}"));
+        let registry = Registry::new(SpecStore::new(), format!("file://{}", root.display()));
+        assert_eq!(unpatched_note(&registry), None);
+
+        let entry = registry
+            .publish_patch_set(PATCH_RESOLVED.as_bytes())
+            .unwrap();
+        let note = unpatched_note(&registry).unwrap();
+        assert!(note.contains(&entry.address), "{note}");
+
+        registry.publish_patch_set(b"patches: []\n").unwrap();
+        assert_eq!(unpatched_note(&registry), None);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn patch_output_needs_one_cell_with_the_cli_flag_names() {
+        use clap::Parser;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("nepenthe-cli-patch-{nonce}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let registry_url = format!("file://{}", root.join("registry").display());
+        let registry = Registry::new(SpecStore::new(), registry_url.clone());
+        for variant in ["cpu", "gpu"] {
+            let coords = Coordinates::new("app", "linux-64").with_variant(variant);
+            registry
+                .publish(&coords, "1.0.0", PATCH_BASE_LOCK.as_bytes())
+                .unwrap();
+        }
+        let patches = root.join("patches.yaml");
+        std::fs::write(&patches, PATCH_RESOLVED).unwrap();
+        let output = root.join("out.lock");
+
+        let argv = [
+            "nepenthe",
+            "patch",
+            "app",
+            "--registry",
+            &registry_url,
+            "--platform",
+            "linux-64",
+            "--patches",
+            patches.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ];
+        let Some(Command::Patch(args)) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("unexpected command");
+        };
+        let err = patch(args).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--output needs exactly one cell, but app@1.0.0 has 2; use --output-dir"
+        );
+        assert!(!output.exists());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn cli_parses_build_and_aliases() {
@@ -1997,6 +2481,9 @@ mod tests {
         .unwrap();
         match parsed.command.unwrap() {
             Command::Image(ImageCommand::Build(args)) => {
+                assert_eq!(args.env.as_deref(), Some("app"));
+                assert_eq!(args.registry.as_deref(), Some("file:///registry"));
+                assert!(args.lock.is_none());
                 assert_eq!(
                     args.image_env,
                     [
@@ -2023,6 +2510,254 @@ mod tests {
             ])
             .is_err());
         }
+    }
+
+    #[test]
+    fn image_build_accepts_lock() {
+        use crate::patch::PatchChoice;
+        use clap::Parser;
+
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["nepenthe", "image", "build", "--output", "app.sif"];
+            argv.extend(extra);
+            match Cli::try_parse_from(argv).map(|cli| cli.command) {
+                Ok(Some(Command::Image(ImageCommand::Build(args)))) => Ok(args),
+                Ok(_) => panic!("unexpected command"),
+                Err(e) => Err(e),
+            }
+        };
+        let args = parse(&["--lock", "app.lock", "--patches", "p.yaml"]).unwrap();
+        assert_eq!(args.lock.as_deref(), Some(Path::new("app.lock")));
+        assert!(args.env.is_none());
+        assert!(args.registry.is_none());
+        assert_eq!(
+            args.patch_flags.choice(PatchChoice::RegistryDefault),
+            PatchChoice::File("p.yaml".to_string())
+        );
+        let args = parse(&["app", "--lock", "app.lock", "--no-patches"]).unwrap();
+        assert_eq!(args.env.as_deref(), Some("app"));
+        assert_eq!(
+            args.patch_flags.choice(PatchChoice::RegistryDefault),
+            PatchChoice::Off
+        );
+        assert!(parse(&["app", "--lock", "app.lock", "--registry", "file:///r"]).is_err());
+        assert!(parse(&["--lock", "app.lock", "--label", "1.0.0"]).is_err());
+    }
+
+    #[test]
+    fn create_patch_flags_pick_the_choice() {
+        use crate::patch::PatchChoice;
+        use clap::Parser;
+
+        let choice = |extra: &[&str]| {
+            let mut argv = vec!["nepenthe", "create", "app", "--prefix", "/tmp/p"];
+            argv.extend(extra);
+            match Cli::try_parse_from(argv).map(|cli| cli.command) {
+                Ok(Some(Command::Create(args))) => {
+                    Ok(args.patch_flags.choice(PatchChoice::RegistryDefault))
+                }
+                Ok(_) => panic!("unexpected command"),
+                Err(e) => Err(e),
+            }
+        };
+        assert_eq!(choice(&[]).unwrap(), PatchChoice::RegistryDefault);
+        assert_eq!(
+            choice(&["--patches", "p.yaml"]).unwrap(),
+            PatchChoice::File("p.yaml".to_string())
+        );
+        assert_eq!(choice(&["--no-patches"]).unwrap(), PatchChoice::Off);
+        assert!(choice(&["--patches", "p.yaml", "--no-patches"]).is_err());
+    }
+
+    #[test]
+    fn patch_flags_override_the_config_key() {
+        use crate::patch::PatchChoice;
+        use clap::Parser;
+
+        let flags = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Some(Command::Shell(args)) => args.patch_flags,
+            Some(Command::Sync(args)) => args.patch_flags,
+            Some(Command::Run(args)) => args.patch_flags,
+            _ => panic!("unexpected command"),
+        };
+        let config = PatchChoice::File("config.yaml".to_string());
+
+        let run = flags(&["nepenthe", "run", "--no-patches", "--", "python"]);
+        assert_eq!(run.choice(config.clone()), PatchChoice::Off);
+        let run = flags(&["nepenthe", "run", "--", "python"]);
+        assert_eq!(run.choice(config.clone()), config);
+
+        let shell = flags(&[
+            "nepenthe",
+            "shell",
+            "app",
+            "--registry",
+            "file:///r",
+            "--patches",
+            "p.yaml",
+        ]);
+        assert_eq!(
+            shell.choice(PatchChoice::RegistryDefault),
+            PatchChoice::File("p.yaml".to_string())
+        );
+
+        let sync = flags(&["nepenthe", "sync", "--no-patches"]);
+        assert_eq!(sync.choice(config.clone()), PatchChoice::Off);
+        let sync = flags(&["nepenthe", "sync"]);
+        assert_eq!(sync.choice(config.clone()), config);
+    }
+
+    #[test]
+    fn cache_prefix_includes_patch_set() {
+        let coords = Coordinates::new("app".to_string(), "linux-64".to_string());
+        let plain = cache_env_prefix(&coords, None).unwrap();
+        assert_eq!(plain.file_name().unwrap(), "app-linux-64");
+        let address = format!("sha256-{}", "0123456789abcdef".repeat(4));
+        let patched = cache_env_prefix(&coords, Some(&address)).unwrap();
+        assert_eq!(patched.file_name().unwrap(), "app-linux-64-p0123456789ab");
+        assert_eq!(patched.parent(), plain.parent());
+    }
+
+    #[test]
+    fn patch_parses_registry_and_version() {
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "nepenthe",
+            "patch",
+            "app",
+            "--registry",
+            "file:///registry",
+            "--label",
+            "1.3.0",
+            "--patches",
+            "meteorjson.yaml",
+            "--version",
+            "1.3.1",
+            "--python",
+            "3.11",
+        ])
+        .unwrap();
+        match parsed.command.unwrap() {
+            Command::Patch(args) => {
+                assert_eq!(args.env.as_deref(), Some("app"));
+                assert_eq!(args.registry.as_deref(), Some("file:///registry"));
+                assert_eq!(args.label, "1.3.0");
+                assert_eq!(args.patches, "meteorjson.yaml");
+                assert_eq!(args.version.as_deref(), Some("1.3.1"));
+                assert_eq!(args.python.as_deref(), Some("3.11"));
+                assert!(args.lock.is_none());
+                assert!(!args.dry_run);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let lock = Cli::try_parse_from([
+            "nepenthe",
+            "patch",
+            "--lock",
+            "app.lock",
+            "--patches",
+            "p.yaml",
+            "--output",
+            "out.lock",
+        ])
+        .unwrap();
+        match lock.command.unwrap() {
+            Command::Patch(args) => {
+                assert!(args.env.is_none());
+                assert_eq!(args.label, "latest");
+                assert_eq!(args.output.as_deref(), Some(Path::new("out.lock")));
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn patch_rejects_version_with_lock() {
+        use clap::Parser;
+
+        let base = ["nepenthe", "patch", "--patches", "p.yaml"];
+        let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra));
+        assert!(parse(&["--lock", "app.lock", "--version", "1.3.1"]).is_err());
+        assert!(parse(&[
+            "app",
+            "--lock",
+            "app.lock",
+            "--registry",
+            "file:///registry"
+        ])
+        .is_err());
+        assert!(parse(&["app"]).is_err(), "needs --registry or --lock");
+        assert!(
+            parse(&["--registry", "file:///registry"]).is_err(),
+            "needs env"
+        );
+        assert!(Cli::try_parse_from([
+            "nepenthe",
+            "patch",
+            "app",
+            "--registry",
+            "file:///registry"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn patch_lock_rejects_registry_axes() {
+        use clap::Parser;
+
+        let base = [
+            "nepenthe",
+            "patch",
+            "--lock",
+            "app.lock",
+            "--patches",
+            "p.yaml",
+        ];
+        let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra));
+        assert!(parse(&["--output", "out.lock"]).is_ok());
+        for flag in ["--platform", "--python", "--variant", "--label"] {
+            assert!(parse(&[flag, "x", "--output", "o"]).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn patches_publish_parses() {
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "nepenthe",
+            "patches",
+            "publish",
+            "security.yaml",
+            "--registry",
+            "file:///registry",
+            "--platform",
+            "linux-64",
+            "--platform",
+            "osx-arm64",
+        ])
+        .unwrap();
+        match parsed.command.unwrap() {
+            Command::Patches(PatchesCommand::Publish {
+                file,
+                registry,
+                platforms,
+            }) => {
+                assert_eq!(file, "security.yaml");
+                assert_eq!(registry, "file:///registry");
+                assert_eq!(platforms, ["linux-64", "osx-arm64"]);
+            }
+            _ => panic!("unexpected command"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["nepenthe", "patches", "show", "--registry", "file:///r"])
+                .unwrap()
+                .command,
+            Some(Command::Patches(PatchesCommand::Show { .. }))
+        ));
+        assert!(Cli::try_parse_from(["nepenthe", "patches", "publish", "p.yaml"]).is_err());
     }
 
     #[test]

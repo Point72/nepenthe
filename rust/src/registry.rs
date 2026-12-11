@@ -18,6 +18,10 @@ use crate::backend::{BackendError, SpecStore};
 /// Name of the index object at the registry root.
 const INDEX_FILE: &str = "index.yaml";
 
+/// Name of the patch-set history at the registry root. It lives apart from the
+/// index so `index.yaml` and older clients are unaffected.
+const PATCH_SETS_FILE: &str = "patch-sets.yaml";
+
 /// Errors raised by the registry layer.
 #[derive(Debug)]
 pub enum RegistryError {
@@ -329,6 +333,23 @@ impl Index {
     }
 }
 
+/// A published patch set: the content address of a patch file under
+/// `patches/` and when it was published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchSetEntry {
+    /// `sha256-<hex>` of the patch file bytes.
+    pub address: String,
+    /// RFC3339 publish time.
+    pub created: String,
+}
+
+/// The `patch-sets.yaml` document. The last entry is the registry default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchSets {
+    #[serde(default)]
+    pub history: Vec<PatchSetEntry>,
+}
+
 /// A versioned registry over a [`SpecStore`]. The index and the immutable,
 /// content-addressed lock objects live under a single `root` URL on any
 /// supported backend (`file://`, `s3://`, `https://`).
@@ -358,6 +379,14 @@ impl Registry {
 
     fn manifest_url(&self, address: &str) -> String {
         format!("{}/manifests/{address}.yaml", self.root)
+    }
+
+    fn patch_sets_url(&self) -> String {
+        format!("{}/{PATCH_SETS_FILE}", self.root)
+    }
+
+    fn patch_set_url(&self, address: &str) -> String {
+        format!("{}/patches/{address}.yaml", self.root)
     }
 
     /// Load the index, returning an empty one if it does not yet exist.
@@ -444,6 +473,65 @@ impl Registry {
         index.releases.push(release.clone());
         self.save_index(&index)?;
         Ok(release)
+    }
+
+    fn load_patch_sets(&self) -> Result<PatchSets, RegistryError> {
+        match self.store.get(&self.patch_sets_url()) {
+            Ok(bytes) => Ok(serde_yaml::from_slice(&bytes)?),
+            Err(BackendError::Fs(FsError::NotFound(_))) => Ok(PatchSets::default()),
+            Err(e) => Err(RegistryError::Backend(e)),
+        }
+    }
+
+    /// Publish `bytes` as the registry's new default patch set.
+    ///
+    /// The patch file is content-addressed and written once; the history in
+    /// `patch-sets.yaml` gains an entry pointing at it. Publishing the current
+    /// default again is a no-op. `index.yaml` is never touched.
+    pub fn publish_patch_set(&self, bytes: &[u8]) -> Result<PatchSetEntry, RegistryError> {
+        let address = content_address(bytes);
+        let mut sets = self.load_patch_sets()?;
+        if let Some(last) = sets.history.last() {
+            if last.address == address {
+                return Ok(last.clone());
+            }
+        }
+
+        self.store.put(&self.patch_set_url(&address), bytes)?;
+        let entry = PatchSetEntry {
+            address,
+            created: jiff::Timestamp::now().to_string(),
+        };
+        sets.history.push(entry.clone());
+        self.store.put(
+            &self.patch_sets_url(),
+            serde_yaml::to_string(&sets)?.as_bytes(),
+        )?;
+        Ok(entry)
+    }
+
+    /// Every published patch set, oldest first. Empty when none was published.
+    pub fn patch_set_history(&self) -> Result<Vec<PatchSetEntry>, RegistryError> {
+        Ok(self.load_patch_sets()?.history)
+    }
+
+    /// The registry's default patch set (the latest published) as its address
+    /// and bytes, or `None` when none was published. The bytes are verified
+    /// against the address like a pulled lock.
+    pub fn default_patch_set(&self) -> Result<Option<(String, Vec<u8>)>, RegistryError> {
+        let Some(entry) = self.load_patch_sets()?.history.pop() else {
+            return Ok(None);
+        };
+        validate_lock_address(&entry.address)?;
+        let bytes = self.store.get(&self.patch_set_url(&entry.address))?;
+        let actual = content_address(&bytes);
+        if actual != entry.address {
+            return Err(RegistryError::IntegrityMismatch {
+                expected: entry.address,
+                actual,
+            });
+        }
+        Ok(Some((entry.address, bytes)))
     }
 
     /// Resolve `label` within `coords` to a release (reads the index).
@@ -822,6 +910,120 @@ mod tests {
             Err(RegistryError::IntegrityMismatch { .. })
         ));
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn temp_registry(name: &str) -> (Registry, std::path::PathBuf) {
+        let mut root = std::env::temp_dir();
+        root.push(format!("nepenthe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let root_url = format!("file://{}", root.to_str().expect("utf-8 temp path"));
+        (Registry::new(SpecStore::new(), &root_url), root)
+    }
+
+    #[test]
+    fn patch_sets_publish_and_default() {
+        let (registry, root) = temp_registry("patch-sets");
+
+        let coords = Coordinates::new("app", "linux-64");
+        registry.publish(&coords, "1.0.0", b"app lock").unwrap();
+        let index_before = std::fs::read(root.join("index.yaml")).unwrap();
+
+        let first = registry
+            .publish_patch_set(b"patches:\n- id: one\n")
+            .unwrap();
+        let second = registry
+            .publish_patch_set(b"patches:\n- id: two\n")
+            .unwrap();
+        assert_eq!(first.address, content_address(b"patches:\n- id: one\n"));
+        assert_ne!(first.address, second.address);
+
+        let (address, bytes) = registry.default_patch_set().unwrap().unwrap();
+        assert_eq!(address, second.address);
+        assert_eq!(bytes, b"patches:\n- id: two\n");
+
+        let history = registry.patch_set_history().unwrap();
+        assert_eq!(history, vec![first.clone(), second]);
+        assert!(root
+            .join("patches")
+            .join(format!("{}.yaml", first.address))
+            .exists());
+        assert_eq!(
+            std::fs::read(root.join("index.yaml")).unwrap(),
+            index_before,
+            "publishing a patch set must not touch index.yaml"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn patch_sets_leave_index_absent() {
+        let (registry, root) = temp_registry("patch-sets-no-index");
+        registry.publish_patch_set(b"patches: []\n").unwrap();
+        assert!(!root.join("index.yaml").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn patch_sets_accept_unknown_fields() {
+        let (registry, root) = temp_registry("patch-sets-unknown");
+        let entry = registry.publish_patch_set(b"patches: []\n").unwrap();
+        let yaml = format!(
+            "history:\n- address: {}\n  created: {}\n  author: someone\nretention: 10\n",
+            entry.address, entry.created
+        );
+        registry
+            .store
+            .put(&registry.patch_sets_url(), yaml.as_bytes())
+            .unwrap();
+        assert_eq!(registry.patch_set_history().unwrap(), vec![entry]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn default_patch_set_none_when_absent() {
+        let (registry, root) = temp_registry("patch-sets-absent");
+        assert_eq!(registry.default_patch_set().unwrap(), None);
+        assert!(registry.patch_set_history().unwrap().is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn default_patch_set_rejects_tampered_bytes() {
+        let (registry, root) = temp_registry("patch-sets-tamper");
+        let entry = registry.publish_patch_set(b"patches: []\n").unwrap();
+        registry
+            .store
+            .put(&registry.patch_set_url(&entry.address), b"tampered")
+            .unwrap();
+        assert!(matches!(
+            registry.default_patch_set(),
+            Err(RegistryError::IntegrityMismatch { .. })
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn default_patch_set_rejects_bad_address() {
+        let (registry, root) = temp_registry("patch-sets-bad-address");
+        let history = PatchSets {
+            history: vec![PatchSetEntry {
+                address: "sha256-../../etc/passwd".to_string(),
+                created: "2026-12-10T00:00:00Z".to_string(),
+            }],
+        };
+        registry
+            .store
+            .put(
+                &registry.patch_sets_url(),
+                serde_yaml::to_string(&history).unwrap().as_bytes(),
+            )
+            .unwrap();
+        assert!(matches!(
+            registry.default_patch_set(),
+            Err(RegistryError::InvalidLockAddress(_))
+        ));
         std::fs::remove_dir_all(&root).ok();
     }
 
