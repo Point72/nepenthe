@@ -40,6 +40,10 @@ use crate::backend::SpecStore;
 use crate::image::{self, ImageError};
 use crate::install::{self, InstallError};
 use crate::manifest::Manifest;
+use crate::patch::{
+    load_patch_choice, patch_for_install, BaseInfo, CandidateSource, PatchChoice, PatchError,
+    PatchReport, PatchesKey,
+};
 use crate::registry::{Coordinates, Label, Registry, RegistryError};
 use crate::solve::{solve, ChannelSettings, SolveError, SolveRequest};
 
@@ -71,6 +75,8 @@ pub enum RunError {
     Install(InstallError),
     /// Building or running the environment's image failed.
     Image(ImageError),
+    /// Loading or applying the patch set failed.
+    Patch(PatchError),
 }
 
 impl fmt::Display for RunError {
@@ -97,6 +103,7 @@ impl fmt::Display for RunError {
             RunError::Solve(e) => write!(f, "{e}"),
             RunError::Install(e) => write!(f, "{e}"),
             RunError::Image(e) => write!(f, "{e}"),
+            RunError::Patch(e) => write!(f, "{e}"),
         }
     }
 }
@@ -109,6 +116,7 @@ impl std::error::Error for RunError {
             RunError::Solve(e) => Some(e),
             RunError::Install(e) => Some(e),
             RunError::Image(e) => Some(e),
+            RunError::Patch(e) => Some(e),
             _ => None,
         }
     }
@@ -141,6 +149,12 @@ impl From<InstallError> for RunError {
 impl From<ImageError> for RunError {
     fn from(e: ImageError) -> Self {
         RunError::Image(e)
+    }
+}
+
+impl From<PatchError> for RunError {
+    fn from(e: PatchError) -> Self {
+        RunError::Patch(e)
     }
 }
 
@@ -214,6 +228,10 @@ struct RawRunConfig {
     /// Materialize via a copy-on-write clone of the base prefix (reflink FS).
     #[serde(default)]
     clone: bool,
+    /// Patch file to apply instead of the registry's default patch set, or
+    /// `false` to apply none.
+    #[serde(default)]
+    patches: Option<PatchesKey>,
 }
 
 /// A resolved run request: which environment to materialize, the overlay to lay
@@ -254,6 +272,8 @@ pub struct RunConfig {
     pub image_overlay: Option<PathBuf>,
     /// Materialize via a copy-on-write clone of the base prefix (reflink FS).
     pub use_clone: bool,
+    /// The patch set to apply to the base before the overlay.
+    pub patches: PatchChoice,
     /// The directory the config was loaded from, used to resolve relative paths.
     pub base_dir: PathBuf,
 }
@@ -289,6 +309,7 @@ impl RunConfig {
             image_writable: raw.writable,
             image_overlay: raw.overlay_image,
             use_clone: raw.clone,
+            patches: PatchesKey::choice_in(raw.patches.as_ref(), &base_dir),
             base_dir,
         }
     }
@@ -384,6 +405,9 @@ pub struct RunSummary {
     pub overlay_lock: Option<PathBuf>,
     /// The image the command ran in, when `--image` was used.
     pub image: Option<PathBuf>,
+    /// What applying a patch set to the base did, when one was applied, or
+    /// the warning that the registry default was skipped.
+    pub patches: Option<PatchReport>,
     /// The exit status of the executed command.
     pub status: ExitStatus,
 }
@@ -405,6 +429,11 @@ pub async fn run(config: &RunConfig, extra_args: &[String]) -> Result<RunSummary
     run_with_activation_script(config, extra_args, true).await
 }
 
+/// Like [`run`], with nepenthe's generated activation script written only
+/// when `activation_script` is set. This prints the patch report (applied
+/// entries, warnings, failures) to stderr itself, before the command
+/// launches, so it isn't lost behind the command's output; the report is
+/// also returned in [`RunSummary::patches`].
 pub async fn run_with_activation_script(
     config: &RunConfig,
     extra_args: &[String],
@@ -422,7 +451,38 @@ pub async fn run_with_activation_script(
     let label = config.label();
 
     let (version, exact_label) = resolve_release_label(&registry, &coords, &label)?;
-    let base_bytes = registry.pull(&coords, &exact_label)?;
+    let pulled = registry.pull(&coords, &exact_label)?;
+    // Patch the base first, so the overlay is solved against the patched
+    // base and the content key covers the patch set.
+    let (loaded, unavailable) = load_patch_choice(&config.patches, Some(&registry))?;
+    let patch_set = loaded.as_ref().map(|l| l.address.as_str());
+    let base = BaseInfo {
+        environment: config.environment.clone(),
+        version: Some(version.clone()),
+        variant: coords.variant.clone(),
+    };
+    let (base_bytes, patched) = patch_for_install(
+        pulled.clone(),
+        &config.environment,
+        &platform,
+        &base,
+        loaded.as_ref(),
+        || {
+            let (channels, settings) = base_channels(&registry, &coords, &exact_label, &pulled);
+            CandidateSource::Channels { channels, settings }
+        },
+    )
+    .await?;
+    let (record, mut report) = patched.unzip();
+    if let Some(warning) = unavailable {
+        report
+            .get_or_insert_with(PatchReport::default)
+            .warnings
+            .push(warning);
+    }
+    for line in report.iter().flat_map(PatchReport::stderr_lines) {
+        eprintln!("{line}");
+    }
     let base_lock = install::parse_lock(&base_bytes)?;
     let base_records = install::lock_records(&base_lock, &config.environment, &platform)?;
 
@@ -473,7 +533,12 @@ pub async fn run_with_activation_script(
                 config.base_dir.join(p)
             }
         }
-        None => default_run_prefix(&base_bytes, &config.overlay_conda, &config.overlay_pip)?,
+        None => default_run_prefix(
+            &base_bytes,
+            patch_set,
+            &config.overlay_conda,
+            &config.overlay_pip,
+        )?,
     };
 
     // Reuse an already-materialized prefix; otherwise install the combined set.
@@ -482,7 +547,7 @@ pub async fn run_with_activation_script(
             // Copy-on-write tier: materialize the base once into its own
             // content-keyed prefix, clone it (near-instant on a reflink FS),
             // then let rattler install only the overlay delta on top.
-            let base_prefix = default_run_prefix(&base_bytes, &[], &[])?;
+            let base_prefix = default_run_prefix(&base_bytes, patch_set, &[], &[])?;
             if !base_prefix.join("conda-meta").is_dir() {
                 install::install_records_with_activation_script(
                     base_records.clone(),
@@ -493,6 +558,9 @@ pub async fn run_with_activation_script(
                     activation_script,
                 )
                 .await?;
+                if let Some(record) = &record {
+                    record.write(&base_prefix)?;
+                }
             }
             if base_prefix != prefix {
                 install::clone_prefix(&base_prefix, &prefix)?;
@@ -516,6 +584,9 @@ pub async fn run_with_activation_script(
                 activation_script,
             )
             .await?;
+        }
+        if let Some(record) = &record {
+            record.write(&prefix)?;
         }
     }
 
@@ -573,7 +644,10 @@ pub async fn run_with_activation_script(
                 &platform,
                 config.version.as_deref().unwrap_or("latest"),
                 config.image_lazy,
-                &image::ImageConfig::default(),
+                &image::ImageConfig {
+                    patches: image::patches_label(&prefix)?,
+                    ..image::ImageConfig::default()
+                },
             )?;
         }
         // Editable dirs are bound + on PYTHONPATH; a lazy image also binds the
@@ -602,6 +676,7 @@ pub async fn run_with_activation_script(
         pip_overlay: config.overlay_pip.len(),
         overlay_lock,
         image,
+        patches: report,
         status,
     })
 }
@@ -609,13 +684,13 @@ pub async fn run_with_activation_script(
 /// The channels (and channel settings) to solve an overlay against: the base
 /// environment's manifest if it is recoverable (embedded band or registry
 /// sidecar), else a plain `conda-forge`.
-fn base_channels(
+pub(crate) fn base_channels(
     registry: &Registry,
     coords: &Coordinates,
     label: &Label,
     base_bytes: &[u8],
 ) -> (Vec<String>, ChannelSettings) {
-    let manifest_yaml = crate::embed::extract_manifest(base_bytes)
+    crate::embed::extract_manifest(base_bytes)
         .ok()
         .flatten()
         .or_else(|| {
@@ -624,24 +699,41 @@ fn base_channels(
                 .ok()
                 .flatten()
                 .and_then(|b| String::from_utf8(b).ok())
-        });
-    if let Some(yaml) = manifest_yaml {
-        if let Ok(manifest) = Manifest::from_yaml_str(&yaml) {
-            let settings = ChannelSettings::from_manifest(&manifest);
-            let channels = manifest.project.channels.clone();
-            if !channels.is_empty() {
-                return (channels, settings);
-            }
-        }
-    }
-    (vec!["conda-forge".to_string()], ChannelSettings::default())
+        })
+        .and_then(|yaml| manifest_channels(&yaml))
+        .unwrap_or_else(|| (vec!["conda-forge".to_string()], ChannelSettings::default()))
 }
 
-/// The content key for a `(base lock, conda overlay, pip overlay)` triple, so
-/// identical runs reuse the same materialized environment.
-fn run_digest(base_bytes: &[u8], overlay_conda: &[String], overlay_pip: &[String]) -> String {
+/// The channels and channel settings of the manifest banded into a lock, or
+/// `None` when it has no usable manifest band.
+pub(crate) fn lock_channels(lock_bytes: &[u8]) -> Option<(Vec<String>, ChannelSettings)> {
+    let yaml = crate::embed::extract_manifest(lock_bytes).ok().flatten()?;
+    manifest_channels(&yaml)
+}
+
+/// A manifest's channels and settings; `None` when it doesn't parse or lists
+/// no channels.
+fn manifest_channels(yaml: &str) -> Option<(Vec<String>, ChannelSettings)> {
+    let manifest = Manifest::from_yaml_str(yaml).ok()?;
+    let channels = manifest.project.channels.clone();
+    (!channels.is_empty()).then(|| (channels, ChannelSettings::from_manifest(&manifest)))
+}
+
+/// The content key for a base lock, the address of the patch set applied to
+/// it, and the conda and pip overlays, so identical runs reuse the same
+/// materialized environment. An unpatched base hashes no address.
+fn run_digest(
+    base_bytes: &[u8],
+    patch_set: Option<&str>,
+    overlay_conda: &[String],
+    overlay_pip: &[String],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(base_bytes);
+    if let Some(address) = patch_set {
+        hasher.update(b"\x00s");
+        hasher.update(address.as_bytes());
+    }
     for spec in overlay_conda {
         hasher.update(b"\x00c");
         hasher.update(spec.as_bytes());
@@ -653,14 +745,15 @@ fn run_digest(base_bytes: &[u8], overlay_conda: &[String], overlay_pip: &[String
     hex::encode(&hasher.finalize()[..16])
 }
 
-/// A content-keyed cache prefix for a `(base lock, conda overlay, pip overlay)`
-/// triple, so identical runs reuse the same materialized environment.
+/// A content-keyed cache prefix for a base lock, its patch set, and the conda
+/// and pip overlays, so identical runs reuse the same materialized environment.
 fn default_run_prefix(
     base_bytes: &[u8],
+    patch_set: Option<&str>,
     overlay_conda: &[String],
     overlay_pip: &[String],
 ) -> Result<PathBuf, RunError> {
-    let digest = run_digest(base_bytes, overlay_conda, overlay_pip);
+    let digest = run_digest(base_bytes, patch_set, overlay_conda, overlay_pip);
     let cache = rattler_cache::default_cache_dir()
         .map_err(|e| RunError::Io(std::io::Error::other(e.to_string())))?;
     Ok(cache.join("nepenthe-run").join(digest))
@@ -916,15 +1009,105 @@ overlay = { conda = ["polars>=1"], pip = ["rich", "httpx2>=0.27"] }
     #[test]
     fn run_digest_distinguishes_conda_and_pip_overlays() {
         let base = b"lockbytes";
-        let only_conda = run_digest(base, &["numpy".into()], &[]);
-        let only_pip = run_digest(base, &[], &["numpy".into()]);
-        let both = run_digest(base, &["numpy".into()], &["rich".into()]);
+        let only_conda = run_digest(base, None, &["numpy".into()], &[]);
+        let only_pip = run_digest(base, None, &[], &["numpy".into()]);
+        let both = run_digest(base, None, &["numpy".into()], &["rich".into()]);
         // The same spec on a different overlay axis keys a different prefix.
         assert_ne!(only_conda, only_pip);
         assert_ne!(only_conda, both);
         assert_ne!(only_pip, both);
         // Deterministic.
-        assert_eq!(only_conda, run_digest(base, &["numpy".into()], &[]));
+        assert_eq!(only_conda, run_digest(base, None, &["numpy".into()], &[]));
+    }
+
+    #[test]
+    fn run_digest_changes_with_patch_set() {
+        let base = b"lockbytes";
+        let overlay = ["numpy".to_string()];
+        let unpatched = run_digest(base, None, &overlay, &[]);
+        // Unpatched runs keep the key they had before patch sets existed.
+        assert_eq!(unpatched, "31964b4a05dc2169dbd988c71dca5c3d");
+        let a = run_digest(base, Some("sha256-aaaa"), &overlay, &[]);
+        let b = run_digest(base, Some("sha256-bbbb"), &overlay, &[]);
+        assert_ne!(a, unpatched);
+        assert_ne!(a, b);
+        assert_eq!(a, run_digest(base, Some("sha256-aaaa"), &overlay, &[]));
+    }
+
+    #[test]
+    fn run_relative_patches_resolve_against_config_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("nepenthe-run-relpatch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pyproject = dir.join("pyproject.toml");
+        let config_with = |patches: &str| {
+            std::fs::write(
+                &pyproject,
+                format!("[tool.nepenthe.run]\nenvironment = \"myenv\"\nregistry = \"file:///srv/nepenthe\"\npatches = '{patches}'\n"),
+            )
+            .unwrap();
+            RunConfig::from_pyproject(&pyproject).unwrap().patches
+        };
+        assert_eq!(
+            config_with("patches.yaml"),
+            PatchChoice::File(dir.join("patches.yaml").display().to_string())
+        );
+        let absolute = std::env::temp_dir().join("p.yaml").display().to_string();
+        assert_eq!(config_with(&absolute), PatchChoice::File(absolute.clone()));
+        assert_eq!(
+            config_with("s3://bucket/p.yaml"),
+            PatchChoice::File("s3://bucket/p.yaml".to_string())
+        );
+
+        let script = dir.join("script.py");
+        std::fs::write(
+            &script,
+            "# /// nepenthe\n# environment = \"myenv\"\n# registry = \"file:///srv/nepenthe\"\n# patches = \"p.yaml\"\n# ///\n",
+        )
+        .unwrap();
+        let config = RunConfig::from_inline_script(&script).unwrap().unwrap();
+        assert_eq!(
+            config.patches,
+            PatchChoice::File(dir.join("p.yaml").display().to_string())
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_patches_key_parses() {
+        let dir = std::env::temp_dir().join(format!("nepenthe-run-patches-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pyproject = dir.join("pyproject.toml");
+        std::fs::write(
+            &pyproject,
+            "[tool.nepenthe.run]\nenvironment = \"myenv\"\nregistry = \"file:///srv/nepenthe\"\npatches = false\n",
+        )
+        .unwrap();
+        let config = RunConfig::from_pyproject(&pyproject).unwrap();
+        assert_eq!(config.patches, PatchChoice::Off);
+
+        let script = dir.join("script.py");
+        std::fs::write(
+            &script,
+            "# /// nepenthe\n# environment = \"myenv\"\n# registry = \"file:///srv/nepenthe\"\n# patches = \"file:///srv/p.yaml\"\n# ///\n",
+        )
+        .unwrap();
+        let config = RunConfig::from_inline_script(&script).unwrap().unwrap();
+        assert_eq!(
+            config.patches,
+            PatchChoice::File("file:///srv/p.yaml".to_string())
+        );
+
+        std::fs::write(
+            &script,
+            "# /// nepenthe\n# environment = \"myenv\"\n# registry = \"file:///srv/nepenthe\"\n# ///\n",
+        )
+        .unwrap();
+        let config = RunConfig::from_inline_script(&script).unwrap().unwrap();
+        assert_eq!(config.patches, PatchChoice::RegistryDefault);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -994,5 +1177,16 @@ overlay = { conda = ["polars>=1"], pip = ["rich", "httpx2>=0.27"] }
             first_manifest.as_bytes()
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lock_channels_reads_the_manifest_band() {
+        let lock = "version: 6\nenvironments: {}\npackages: []\n";
+        let manifest = "project:\n  name: demo\n  channels: [https://example.com/internal]\n";
+        let banded = crate::embed::embed_manifest(lock, manifest).unwrap();
+
+        let (channels, _) = lock_channels(banded.as_bytes()).unwrap();
+        assert_eq!(channels, ["https://example.com/internal"]);
+        assert!(lock_channels(lock.as_bytes()).is_none());
     }
 }

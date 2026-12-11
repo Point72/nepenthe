@@ -106,6 +106,8 @@ mirror the CLI. See [Installation](Installation).
 - [Channels & Artifactory](Channels): configure package servers.
 - [Registry & Versioning](Registry): publish and resolve versions.
 - [Installing Environments](Install): install into a prefix.
+- [Patching](Patching): fix a package in published environments without a
+  re-solve.
 - [Consuming in a Project](Projects): use a shared environment in a repo.
 - [Packing](Packing): transfer environments to air-gapped hosts.
 - [Python API](Python-API): use nepenthe from Python.

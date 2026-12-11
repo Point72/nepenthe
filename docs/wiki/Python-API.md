@@ -54,6 +54,17 @@ registry release version is resolved. `activation_script=False` removes a
 previous Nepenthe-generated script from the prefix; package-provided activation
 scripts remain untouched.
 
+`create` also accepts `patches`, which picks the [patch set](Patching) applied
+before installing: `None` (the default) or `True` for the registry's default
+patch set, a path or URL `str` for another patch file, and `False` for none.
+`sync` reads the choice from the `pyproject.toml` `patches` key. Both print
+the applied patches, warnings, and failed entries to stderr, as the CLI does.
+The summary's `patches` is `None` when no patch set was used. Otherwise it is
+a dict with `applied` (ids), `failed` (dicts with `id`, `platform`, and
+`reason`), and `warnings`. A registry default that couldn't be used appears as
+a warning. `status` returns the prefix's patch record under `patches`
+(`patch_set`, `applied`, `failed`), or `None`.
+
 ```python
 # resolve latest → pull → install into a prefix (no conda)
 summary = nepenthe.create(
@@ -88,6 +99,38 @@ script = nepenthe.activate("./envs/app", shell="bash")
 # remove a prefix
 nepenthe.remove("./envs/app")
 ```
+
+## Patching
+
+`patch` applies a patch file to a published release or a lock file as the
+producer, like [`nepenthe patch`](Patching#patch-and-publish-a-release). Any
+failed entry raises `RuntimeError`, as does a patch file that changes nothing.
+The applied entries and warnings are printed to stderr.
+
+```python
+# publish every cell of app@1.3.0, patched, as 1.3.1
+published = nepenthe.patch(
+    "app", registry="file:///srv/nepenthe", label="1.3.0",
+    patches="meteorjson.yaml", version="1.3.1",
+)
+print(published)               # ["app-py3.11@1.3.1"]
+
+# write one lock per cell instead of publishing
+paths = nepenthe.patch(
+    "app", registry="file:///srv/nepenthe", label="1.3.0",
+    patches="meteorjson.yaml", output_dir="locks",
+)
+
+# patch a local lock file
+paths = nepenthe.patch(lock="app.lock", patches="meteorjson.yaml", output="app-patched.lock")
+```
+
+Pass exactly one base, `registry` (with `env`) or `lock`, and exactly one
+destination: `output` (a base with one cell), `output_dir`, or `version`.
+With `registry`, `platform`, `python`, `variant`, and `label` select the base
+release as for `nepenthe patch`. With `lock`, `env` defaults to the lock's only
+environment, and `platform`, `python`, `variant`, and `version` are rejected
+with `ValueError`.
 
 ## Air-gapped bundles
 
@@ -166,16 +209,17 @@ rather than raised.
 | Function           | Returns                                                                                                 |
 | ------------------ | ------------------------------------------------------------------------------------------------------- |
 | `build`            | list of cell dicts (`cell`, `variant`, `python`, `platforms`, `lock_path`, `releases`)                  |
-| `create`           | summary dict (`prefix`, `environment`, `platform`, `packages`)                                          |
+| `create`           | summary dict (`prefix`, `environment`, `platform`, `packages`, `patches`)                               |
+| `patch`            | list of `str`: the paths written, or one `"<cell>@<version>"` per published cell                        |
 | `pull`             | `int`: bytes written                                                                                    |
 | `manifest`         | `str`: the recovered manifest YAML                                                                      |
 | `publish` / `show` | release dict (`environment`, `platform`, `python`, `variant`, `version`, `lock`, `manifest`, `created`) |
 | `diff`             | dict (`up_to_date`, `added`, `removed`, `changed`)                                                      |
-| `status`           | dict (`prefix`, `exists`, `packages`)                                                                   |
+| `status`           | dict (`prefix`, `exists`, `packages`, `patches`)                                                        |
 | `activate`         | `str`: the activation script                                                                            |
 | `pack`             | summary dict (`output`, `environment`, `platforms`, `packages`, `bytes`)                                |
-| `unpack`           | summary dict (`prefix`, `environment`, `platform`, `packages`)                                          |
-| `sync`             | summary dict (`prefix`, `environment`, `platform`, `packages`)                                          |
+| `unpack`           | summary dict (`prefix`, `environment`, `platform`, `packages`, `patches`), with `patches` always `None` |
+| `sync`             | summary dict (`prefix`, `environment`, `platform`, `packages`, `patches`)                               |
 | `check`            | report dict (`dependencies`, `satisfied`, `conflicts`, `missing`, `skipped`, `has_conflicts`)           |
 | `try_solve`        | report dict (`satisfiable`, `platform`, `packages`, `conflict`)                                         |
 | `list_releases`    | list of release dicts (newest first)                                                                    |

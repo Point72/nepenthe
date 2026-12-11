@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use crate::install::{self, InstallError};
+use crate::patch::{PatchChoice, PatchError, PatchReport, PrefixPatchRecord};
 use crate::registry::{Coordinates, Label, Registry, RegistryError};
 
 /// The default base image: a small glibc OS supplying the loader and `/bin/sh`.
@@ -55,6 +56,8 @@ pub enum ImageError {
     Oci(String),
     /// The image configuration is invalid.
     Config(String),
+    /// Reading the prefix's patch record failed.
+    Patch(PatchError),
 }
 
 impl fmt::Display for ImageError {
@@ -76,6 +79,7 @@ impl fmt::Display for ImageError {
             ),
             ImageError::Oci(msg) => write!(f, "OCI build failed: {msg}"),
             ImageError::Config(msg) => write!(f, "invalid image configuration: {msg}"),
+            ImageError::Patch(e) => write!(f, "{e}"),
         }
     }
 }
@@ -86,6 +90,7 @@ impl std::error::Error for ImageError {
             ImageError::Registry(e) => Some(e),
             ImageError::Install(e) => Some(e),
             ImageError::Io(e) => Some(e),
+            ImageError::Patch(e) => Some(e),
             _ => None,
         }
     }
@@ -100,6 +105,12 @@ impl From<RegistryError> for ImageError {
 impl From<InstallError> for ImageError {
     fn from(e: InstallError) -> Self {
         ImageError::Install(e)
+    }
+}
+
+impl From<PatchError> for ImageError {
+    fn from(e: PatchError) -> Self {
+        ImageError::Patch(e)
     }
 }
 
@@ -120,6 +131,9 @@ pub struct ImageSummary {
     pub image_prefix: PathBuf,
     /// The platform built for.
     pub platform: String,
+    /// What applying a patch set did, when this build installed the prefix
+    /// and applied one.
+    pub patches: Option<PatchReport>,
 }
 
 /// What to package a materialized environment into.
@@ -154,6 +168,10 @@ pub struct ImageConfig {
     /// The environment's path inside the image, when it differs from the host
     /// prefix it is staged in.
     pub prefix: Option<PathBuf>,
+    /// Address of the patch set applied to the environment, labelled
+    /// `org.nepenthe.patches`. The build functions set it from the prefix's
+    /// patch record ([`patches_label`]) and ignore it on input.
+    pub patches: Option<String>,
 }
 
 impl ImageConfig {
@@ -200,6 +218,14 @@ impl ImageConfig {
     fn image_prefix<'a>(&'a self, staged: &'a Path) -> &'a Path {
         self.prefix.as_deref().unwrap_or(staged)
     }
+}
+
+/// The `org.nepenthe.patches` label of an image of `prefix`: the address of
+/// the patch set it was installed with, when at least one entry applied.
+pub fn patches_label(prefix: &Path) -> Result<Option<String>, PatchError> {
+    Ok(PrefixPatchRecord::read(prefix)?
+        .filter(|record| !record.applied.is_empty())
+        .map(|record| record.patch_set))
 }
 
 /// The default environment path inside an image.
@@ -312,6 +338,11 @@ pub fn apptainer_definition(
     } else {
         String::new()
     };
+    let patches = config
+        .patches
+        .as_ref()
+        .map(|address| format!("    org.nepenthe.patches {address}\n"))
+        .unwrap_or_default();
     format!(
         "Bootstrap: {bootstrap}\n\
          From: {from}\n\
@@ -325,7 +356,8 @@ pub fn apptainer_definition(
          %labels\n    \
          org.nepenthe.environment {env}\n    \
          org.nepenthe.platform {platform}\n    \
-         org.nepenthe.label {label}\n",
+         org.nepenthe.label {label}\n\
+         {patches}",
     )
 }
 
@@ -370,6 +402,9 @@ pub fn containerfile(
          LABEL org.nepenthe.platform=\"{platform}\"\n\
          LABEL org.nepenthe.label=\"{label}\"\n",
     ));
+    if let Some(address) = &config.patches {
+        out.push_str(&format!("LABEL org.nepenthe.patches=\"{address}\"\n"));
+    }
     if let Some(user) = &config.user {
         out.push_str(&format!("USER {user}\n"));
     }
@@ -614,6 +649,7 @@ pub fn exec_in_image(
 /// into `target` (SIF or OCI), bootstrapping from `base`. The image is activated:
 /// it exports the release's activation variables (identity and manifest
 /// `activation.env`) and sources the prefix's activation hooks before the command.
+/// The registry's default patch set, when it has one, is applied.
 ///
 /// Performs network and filesystem I/O and shells out to the image engine; await
 /// inside a tokio runtime.
@@ -636,13 +672,15 @@ pub async fn build(
         label_text,
         true,
         &ImageConfig::default(),
+        &PatchChoice::RegistryDefault,
     )
     .await
 }
 
 /// Like [`build`], with `activation_script` controlling nepenthe's identity hook
-/// and its baked-in variables, and `extra` supplying further variables (which
-/// win over the release's) and an OCI runtime user.
+/// and its baked-in variables, `extra` supplying further variables (which
+/// win over the release's) and an OCI runtime user, and `patches` choosing the
+/// patch set applied when the prefix is installed.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_with_activation_script(
     registry: &Registry,
@@ -654,14 +692,121 @@ pub async fn build_with_activation_script(
     label_text: &str,
     activation_script: bool,
     extra: &ImageConfig,
+    patches: &PatchChoice,
 ) -> Result<ImageSummary, ImageError> {
+    let mut config = image_config(prefix, target, extra)?;
+    if activation_script {
+        config.env = install::registry_activation_env(registry, coords, label)?;
+    }
+    config.env.extend(extra.env.iter().cloned());
+
+    // Materialize the environment (self-contained: every package on disk).
+    let report = if !prefix.join("conda-meta").is_dir() {
+        install::create_relocated(
+            registry,
+            coords,
+            label,
+            prefix,
+            config.prefix.as_deref(),
+            install::LinkScripts::Skip,
+            activation_script,
+            patches,
+        )
+        .await?
+        .patches
+    } else {
+        install::ensure_activation_script(
+            prefix,
+            &coords.environment,
+            &coords.platform,
+            activation_script,
+        )?;
+        None
+    };
+    package(
+        prefix,
+        base,
+        target,
+        &coords.environment,
+        &coords.platform,
+        label_text,
+        config,
+        report,
+    )
+}
+
+/// Like [`build_with_activation_script`], from the `environment`/`platform` of a
+/// local lock rather than a registry release. `python` and `variant` select the
+/// lock's activation hooks and the patch entries that apply. With no registry,
+/// `PatchChoice::RegistryDefault` applies nothing.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_from_lock(
+    lock_bytes: &[u8],
+    environment: &str,
+    platform: &str,
+    python: Option<&str>,
+    variant: Option<&str>,
+    base: &str,
+    prefix: &Path,
+    target: &ImageTarget,
+    label_text: &str,
+    activation_script: bool,
+    extra: &ImageConfig,
+    patches: &PatchChoice,
+) -> Result<ImageSummary, ImageError> {
+    let mut config = image_config(prefix, target, extra)?;
+    if activation_script {
+        config.env =
+            install::lock_activation_env(lock_bytes, environment, platform, python, variant);
+    }
+    config.env.extend(extra.env.iter().cloned());
+
+    let report = if !prefix.join("conda-meta").is_dir() {
+        install::create_from_lock(
+            lock_bytes.to_vec(),
+            environment,
+            platform,
+            python,
+            variant,
+            prefix,
+            config.prefix.as_deref(),
+            install::LinkScripts::Skip,
+            activation_script,
+            patches,
+        )
+        .await?
+        .patches
+    } else {
+        install::ensure_activation_script(prefix, environment, platform, activation_script)?;
+        None
+    };
+    package(
+        prefix,
+        base,
+        target,
+        environment,
+        platform,
+        label_text,
+        config,
+        report,
+    )
+}
+
+/// Check `extra` for packaging `prefix` into `target`, and start the image's
+/// configuration from it: activated, with `extra`'s user, and with an image
+/// path only when it differs from `prefix`. Variables are left to the caller.
+fn image_config(
+    prefix: &Path,
+    target: &ImageTarget,
+    extra: &ImageConfig,
+) -> Result<ImageConfig, ImageError> {
     extra.validate()?;
     if extra.user.is_some() && matches!(target, ImageTarget::Sif { .. }) {
         return Err(ImageError::Config(
             "a runtime user is only supported for OCI images".into(),
         ));
     }
-    let relocate_to = extra.prefix.as_deref().filter(|p| *p != prefix);
+    let relocate_to = extra.prefix.clone().filter(|p| p != prefix);
     if relocate_to.is_some() {
         if matches!(target, ImageTarget::Sif { lazy: true, .. }) {
             return Err(ImageError::Config(
@@ -675,46 +820,37 @@ pub async fn build_with_activation_script(
             )));
         }
     }
-    let mut config = ImageConfig {
+    Ok(ImageConfig {
         env: Vec::new(),
         activate: true,
         user: extra.user.clone(),
-        prefix: relocate_to.map(Path::to_path_buf),
-    };
-    if activation_script {
-        config.env = install::registry_activation_env(registry, coords, label)?;
-    }
-    config.env.extend(extra.env.iter().cloned());
+        prefix: relocate_to,
+        patches: None,
+    })
+}
 
-    // Materialize the environment (self-contained: every package on disk).
-    if !prefix.join("conda-meta").is_dir() {
-        install::create_relocated(
-            registry,
-            coords,
-            label,
-            prefix,
-            relocate_to,
-            install::LinkScripts::Skip,
-            activation_script,
-        )
-        .await?;
-    } else {
-        install::ensure_activation_script(
-            prefix,
-            &coords.environment,
-            &coords.platform,
-            activation_script,
-        )?;
-    }
-
+/// Package a materialized `prefix` into `target`, labelled with the patch set
+/// its record names. `report` is what this build's install applied, if any.
+#[allow(clippy::too_many_arguments)]
+fn package(
+    prefix: &Path,
+    base: &str,
+    target: &ImageTarget,
+    environment: &str,
+    platform: &str,
+    label_text: &str,
+    mut config: ImageConfig,
+    report: Option<PatchReport>,
+) -> Result<ImageSummary, ImageError> {
+    config.patches = patches_label(prefix)?;
     let artifact = match target {
         ImageTarget::Sif { output, lazy } => {
             package_sif(
                 prefix,
                 base,
                 output,
-                &coords.environment,
-                &coords.platform,
+                environment,
+                platform,
                 label_text,
                 *lazy,
                 &config,
@@ -726,8 +862,8 @@ pub async fn build_with_activation_script(
                 prefix,
                 base,
                 tag,
-                &coords.environment,
-                &coords.platform,
+                environment,
+                platform,
                 label_text,
                 &config,
             )?;
@@ -739,7 +875,8 @@ pub async fn build_with_activation_script(
         artifact,
         prefix: prefix.to_path_buf(),
         image_prefix: config.image_prefix(prefix).to_path_buf(),
-        platform: coords.platform.clone(),
+        platform: platform.to_string(),
+        patches: report,
     })
 }
 
@@ -862,6 +999,7 @@ mod tests {
             activate: true,
             user: Some("ray".into()),
             prefix: None,
+            patches: None,
         }
     }
 
@@ -949,6 +1087,7 @@ mod tests {
             activate: true,
             user: user.map(Into::into),
             prefix: None,
+            patches: None,
         };
         assert!(bad(vec![("OK_1", "value with spaces")], Some("ray"))
             .validate()
@@ -1046,6 +1185,7 @@ mod tests {
             activate: false,
             user: Some("ray".into()),
             prefix: None,
+            patches: None,
         };
         build_with_activation_script(
             &registry,
@@ -1059,6 +1199,7 @@ mod tests {
             "latest",
             true,
             &extra,
+            &PatchChoice::RegistryDefault,
         )
         .await
         .unwrap();
@@ -1099,6 +1240,7 @@ mod tests {
             "latest",
             true,
             &extra,
+            &PatchChoice::RegistryDefault,
         )
         .await;
         assert!(matches!(rejected, Err(ImageError::Config(_))));
@@ -1112,6 +1254,7 @@ mod tests {
             "latest",
             false,
             &ImageConfig::default(),
+            &PatchChoice::RegistryDefault,
         )
         .await
         .unwrap();
@@ -1158,6 +1301,137 @@ mod tests {
         assert!(!cf.contains("/cache/staging"));
     }
 
+    fn patched() -> ImageConfig {
+        ImageConfig {
+            patches: Some("sha256-abc".into()),
+            ..ImageConfig::default()
+        }
+    }
+
+    #[test]
+    fn definition_has_patches_label() {
+        let def = apptainer_definition(
+            Path::new("/opt/app"),
+            "debian:bookworm-slim",
+            "app",
+            "linux-64",
+            "1.0.0",
+            false,
+            &patched(),
+        );
+        assert!(
+            def.ends_with("    org.nepenthe.label 1.0.0\n    org.nepenthe.patches sha256-abc\n")
+        );
+    }
+
+    #[test]
+    fn containerfile_has_patches_label() {
+        let cf = containerfile(
+            Path::new("/opt/app"),
+            "debian:bookworm-slim",
+            "app",
+            "linux-64",
+            "1.0.0",
+            &patched(),
+        );
+        assert!(cf.contains(
+            "LABEL org.nepenthe.label=\"1.0.0\"\nLABEL org.nepenthe.patches=\"sha256-abc\"\n"
+        ));
+    }
+
+    #[test]
+    fn no_patches_label_when_unpatched() {
+        let config = ImageConfig::default();
+        let p = Path::new("/opt/app");
+        let def = apptainer_definition(p, "base", "app", "linux-64", "1.0.0", false, &config);
+        let cf = containerfile(p, "base", "app", "linux-64", "1.0.0", &config);
+        assert!(!def.contains("org.nepenthe.patches"));
+        assert!(!cf.contains("org.nepenthe.patches"));
+    }
+
+    /// A lock for the current platform with no packages, so it installs offline.
+    #[cfg(unix)]
+    fn empty_lock() -> Vec<u8> {
+        let platform = rattler_conda_types::Platform::current();
+        format!(
+            "version: 6\nplatforms:\n- name: {platform}\n  virtual-packages: []\n\
+             environments:\n  app:\n    channels: []\n    packages:\n      {platform}: []\n\
+             packages: []\n"
+        )
+        .into_bytes()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_from_lock_labels_patched_image() {
+        let dir = std::env::temp_dir().join(format!("nepenthe-image-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Removing an absent package changes nothing: the set is recorded,
+        // but no entry is applied.
+        let drop_foo = "patches:\n  - id: drop-foo\n    remove: [foo]\n    \
+                        exclude-newer: \"2026-12-10T00:00:00Z\"\n";
+        let patch_file = dir.join("patches.yaml");
+        std::fs::write(&patch_file, drop_foo).unwrap();
+        let address = crate::registry::content_address(drop_foo.as_bytes());
+        let (apptainer, recipe) = recording_engine(&dir, "apptainer", 4);
+        std::env::set_var("NEPENTHE_APPTAINER", &apptainer);
+
+        let platform = rattler_conda_types::Platform::current().to_string();
+        let prefix = dir.join("prefix");
+        let target = ImageTarget::Sif {
+            output: dir.join("app.sif"),
+            lazy: false,
+        };
+        let build = |patches: crate::patch::PatchChoice| {
+            let (platform, prefix, target) = (&platform, &prefix, &target);
+            async move {
+                build_from_lock(
+                    &empty_lock(),
+                    "app",
+                    platform,
+                    None,
+                    None,
+                    "debian:bookworm-slim",
+                    prefix,
+                    target,
+                    "app",
+                    true,
+                    &ImageConfig::default(),
+                    &patches,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let summary = build(crate::patch::PatchChoice::File(
+            patch_file.display().to_string(),
+        ))
+        .await;
+        assert!(summary.patches.is_some());
+        let def = std::fs::read_to_string(&recipe).unwrap();
+        assert!(def.contains("    org.nepenthe.label app\n"));
+        assert!(!def.contains("org.nepenthe.patches"));
+        assert!(def.contains("    export NEPENTHE_ENVIRONMENT='app'\n"));
+
+        // A reused prefix keeps the label of the patches it was installed with.
+        PrefixPatchRecord {
+            patch_set: address.clone(),
+            applied: vec!["drop-foo".into()],
+            failed: Vec::new(),
+        }
+        .write(&prefix)
+        .unwrap();
+        std::fs::remove_file(&recipe).unwrap();
+        let summary = build(crate::patch::PatchChoice::Off).await;
+        assert!(summary.patches.is_none());
+        let def = std::fs::read_to_string(&recipe).unwrap();
+        assert!(def.contains(&format!("    org.nepenthe.patches {address}\n")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn config_rejects_unsafe_image_prefixes() {
         let with = |prefix: &str| ImageConfig {
@@ -1202,6 +1476,7 @@ mod tests {
                     "latest",
                     true,
                     relocated,
+                    &PatchChoice::RegistryDefault,
                 )
                 .await
             }

@@ -20,6 +20,7 @@ Notes for editors:
 - [Running in an Environment](Running)
 - [Building Images](Images)
 - [Comparing and Composing](Composing)
+- [Patching Environments](Patching)
 - [Consuming in a Project](Projects)
 - [Packing for Air-Gapped Hosts](Packing)
 - [Python API](Python-API)

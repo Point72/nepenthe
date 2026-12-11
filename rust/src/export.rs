@@ -182,6 +182,30 @@ pub fn to_multi_platform_lockfile(
     Ok(builder.finish())
 }
 
+/// Build a lock for one environment from per-platform records, keeping each
+/// platform's [`PlatformData`] (name, subdir, virtual packages) as given.
+pub fn lockfile_from_records(
+    environment: &str,
+    channels: Vec<rattler_lock::Channel>,
+    platforms: Vec<(PlatformData, Vec<RepoDataRecord>)>,
+) -> Result<LockFile, ExportError> {
+    if platforms.is_empty() {
+        return Err(ExportError::Empty);
+    }
+    let mut builder = LockFileBuilder::new()
+        .with_platforms(platforms.iter().map(|(data, _)| data.clone()).collect())
+        .map_err(ExportError::Lock)?
+        .with_channels(environment, channels);
+    for (data, records) in platforms {
+        for record in records {
+            builder = builder
+                .with_conda_package(environment, data.name.as_str(), record.into())
+                .map_err(ExportError::Lock)?;
+        }
+    }
+    Ok(builder.finish())
+}
+
 /// Build a lockfile and render it to its YAML string representation.
 pub fn to_lockfile_string(
     outcome: &SolveOutcome,
@@ -626,6 +650,44 @@ mod tests {
                 env.platforms().map(|p| p.subdir().to_string()).collect();
             assert_eq!(platforms.len(), 2, "got {platforms:?}");
         }
+    }
+
+    #[test]
+    fn lockfile_from_records_keeps_platform_data_and_channels() {
+        let osx = PlatformData {
+            name: PlatformName::try_from("osx-arm64").unwrap(),
+            subdir: Platform::OsxArm64,
+            virtual_packages: vec!["__osx=14.0=0".to_string()],
+        };
+        let linux = PlatformData {
+            name: PlatformName::try_from("linux-64").unwrap(),
+            subdir: Platform::Linux64,
+            virtual_packages: Vec::new(),
+        };
+        let records = outcome().records;
+        let lock = lockfile_from_records(
+            "app",
+            vec!["https://example.com/conda-forge".into()],
+            vec![(osx, records.clone()), (linux, records[..1].to_vec())],
+        )
+        .unwrap();
+        let text = lock.render_to_string().unwrap();
+        let lock = LockFile::from_str_with_base_directory(&text, None).unwrap();
+        let env = lock.environment("app").unwrap();
+        assert_eq!(env.channels().len(), 1);
+        let osx = lock.platform("osx-arm64").unwrap();
+        assert_eq!(osx.virtual_packages(), ["__osx=14.0=0".to_string()]);
+        let count = |p| env.conda_repodata_records(p).unwrap().unwrap().len();
+        assert_eq!(count(osx), 2);
+        assert_eq!(count(lock.platform("linux-64").unwrap()), 1);
+    }
+
+    #[test]
+    fn lockfile_from_records_rejects_empty() {
+        assert!(matches!(
+            lockfile_from_records("app", Vec::new(), Vec::new()),
+            Err(ExportError::Empty)
+        ));
     }
 
     /// Solve python live and exercise every exporter end to end. Ignored by

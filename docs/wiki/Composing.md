@@ -21,7 +21,9 @@ app: 1.2.0 → 1.3.0 (linux-64)
 ~ numpy 2.1.0 -> 2.4.6
 ```
 
-`+` marks an added package, `-` a removed package, and `~` a version change. Select
+`+` marks an added package, `-` a removed package, and `~` a version change. A
+change of build alone shows both builds, as in
+`~ orjson 3.13.0 (py311h6b0c994_0 -> py311h2387b85_1)`. Select
 the cell with `--platform`, `--python`, and `--variant` as for
 [`create`](Install#create).
 

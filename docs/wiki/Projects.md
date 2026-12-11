@@ -36,10 +36,17 @@ platform = "linux-64"                # optional: defaults to the current platfor
 python = "3.11"                      # optional: the python axis value
 variant = "cpu"                      # optional: the variant axis value
 prefix = ".venv"                     # optional: install location (default ".venv")
+patches = "patches.yaml"             # optional: patch file, or false (default: registry default)
 ```
 
 `version` accepts a label: `latest`, an exact version (`1.3.0`), or a range
 (`>=1.2,<2`).
+
+`patches` chooses the [patch set](Patching) that `sync` applies. Without the
+key, `sync` applies the registry's default patch set when it has one. A path or
+URL applies that patch file instead; a relative path is taken relative to the
+directory containing `pyproject.toml`. `false` applies none. `sync --patches`
+and `sync --no-patches` override the key.
 
 Two optional sub-tables, `[tool.nepenthe.package-mappings]` and
 `[tool.nepenthe.extras-mappings]`, adjust how PyPI requirement names are matched

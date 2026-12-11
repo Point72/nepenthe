@@ -289,7 +289,7 @@ pub async fn build(request: &BuildRequest) -> Result<Vec<BuiltCell>, BuildError>
 /// Whether `location` is a spec-backend URL (vs a local filesystem path). Only
 /// the schemes the [`SpecStore`] understands count; anything else (including a
 /// bare or relative path) is treated as a local file.
-fn is_spec_url(location: &str) -> bool {
+pub(crate) fn is_spec_url(location: &str) -> bool {
     ["file://", "s3://", "http://", "https://"]
         .iter()
         .any(|scheme| location.starts_with(scheme))
@@ -297,7 +297,7 @@ fn is_spec_url(location: &str) -> bool {
 
 /// Read a spec's bytes from `location`, which is either a spec-backend URL
 /// (fetched via `store`) or a local filesystem path.
-fn fetch_spec(store: &SpecStore, location: &str) -> Result<Vec<u8>, BuildError> {
+pub(crate) fn fetch_spec(store: &SpecStore, location: &str) -> Result<Vec<u8>, BuildError> {
     if is_spec_url(location) {
         store
             .get(location)
@@ -363,7 +363,7 @@ pub fn cell_stem(environment: &str, selector: &Selector) -> String {
 
 /// Whether a lock filename stem is safe to write under an output directory:
 /// non-empty, with no path separators or parent components that could escape it.
-fn is_safe_stem(stem: &str) -> bool {
+pub(crate) fn is_safe_stem(stem: &str) -> bool {
     !stem.is_empty() && !stem.contains('/') && !stem.contains('\\') && !stem.contains("..")
 }
 

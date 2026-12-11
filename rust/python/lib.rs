@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
@@ -11,6 +11,10 @@ use nepenthe_core::backend::SpecStore;
 use nepenthe_core::install::{self, InstallDiff, InstallSummary, PrefixStatus};
 use nepenthe_core::manifest::{Manifest, Selector};
 use nepenthe_core::pack::PackSummary;
+use nepenthe_core::patch::{
+    load_patch_file, patch_target, FailedPatch, PatchChoice, PatchReport, PatchTarget,
+    PrefixPatchRecord,
+};
 use nepenthe_core::producer::{self, BuildError, BuildRequest, BuiltCell};
 use nepenthe_core::project::{self, CheckReport, DependencyStatus};
 use nepenthe_core::registry::{Coordinates, Index, Label, Registry, Release};
@@ -102,7 +106,59 @@ fn summary_dict<'py>(py: Python<'py>, summary: &InstallSummary) -> PyResult<Boun
     dict.set_item("platform", &summary.platform)?;
     let packages: Vec<String> = summary.packages.iter().map(|p| p.to_string()).collect();
     dict.set_item("packages", packages)?;
+    let patches = summary
+        .patches
+        .as_ref()
+        .map(|report| report_dict(py, report))
+        .transpose()?;
+    dict.set_item("patches", patches)?;
     Ok(dict)
+}
+
+/// Convert failed patch entries into a list of `{id, platform, reason}` dicts.
+fn failed_list<'py>(py: Python<'py>, failed: &[FailedPatch]) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for f in failed {
+        let entry = PyDict::new(py);
+        entry.set_item("id", &f.id)?;
+        entry.set_item("platform", &f.platform)?;
+        entry.set_item("reason", &f.reason)?;
+        list.append(entry)?;
+    }
+    Ok(list)
+}
+
+/// Convert what an install's patching did into a dict of `applied` ids,
+/// `failed` entries, and `warnings`.
+fn report_dict<'py>(py: Python<'py>, report: &PatchReport) -> PyResult<Bound<'py, PyDict>> {
+    let mut applied: Vec<&str> = Vec::new();
+    for a in &report.applied {
+        if !applied.contains(&a.id.as_str()) {
+            applied.push(&a.id);
+        }
+    }
+    let dict = PyDict::new(py);
+    dict.set_item("applied", applied)?;
+    dict.set_item("failed", failed_list(py, &report.failed)?)?;
+    dict.set_item("warnings", report.warnings.clone())?;
+    Ok(dict)
+}
+
+/// Convert a prefix's patch record into a dict of `patch_set`, `applied`,
+/// and `failed`.
+fn record_dict<'py>(py: Python<'py>, record: &PrefixPatchRecord) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("patch_set", &record.patch_set)?;
+    dict.set_item("applied", record.applied.clone())?;
+    dict.set_item("failed", failed_list(py, &record.failed)?)?;
+    Ok(dict)
+}
+
+/// Print what applying a patch set did to stderr, as the CLI does.
+fn print_patch_report(summary: &InstallSummary) {
+    for line in summary.patches.iter().flat_map(PatchReport::stderr_lines) {
+        eprintln!("{line}");
+    }
 }
 
 /// Convert a [`PackSummary`] into a Python dict.
@@ -167,6 +223,12 @@ fn status_dict<'py>(py: Python<'py>, status: &PrefixStatus) -> PyResult<Bound<'p
     dict.set_item("exists", status.exists)?;
     let packages: Vec<String> = status.packages.iter().map(|p| p.to_string()).collect();
     dict.set_item("packages", packages)?;
+    let patches = status
+        .patches
+        .as_ref()
+        .map(|record| record_dict(py, record))
+        .transpose()?;
+    dict.set_item("patches", patches)?;
     Ok(dict)
 }
 
@@ -274,12 +336,40 @@ fn build<'py>(
     Ok(list)
 }
 
+/// Which patch set an install applies, from a Python `patches` argument:
+/// `None` or `True` for the registry default, a `str` for a patch file path
+/// or URL, `False` for none.
+fn patch_choice(patches: Option<&Bound<'_, PyAny>>) -> PyResult<PatchChoice> {
+    let Some(patches) = patches.filter(|p| !p.is_none()) else {
+        return Ok(PatchChoice::RegistryDefault);
+    };
+    if let Ok(enabled) = patches.extract::<bool>() {
+        return Ok(if enabled {
+            PatchChoice::RegistryDefault
+        } else {
+            PatchChoice::Off
+        });
+    }
+    if let Ok(location) = patches.extract::<String>() {
+        return Ok(PatchChoice::File(location));
+    }
+    Err(PyTypeError::new_err(format!(
+        "patches must be None, a str, or a bool, not {}",
+        patches.get_type().name()?
+    )))
+}
+
 /// Resolve a published lock and install it into `prefix` (no conda required).
 /// Set `link_scripts` to run each package's `post-link` script (off by default).
 /// Set `activation_script` to `false` to omit nepenthe's generated identity hook.
-/// Returns an install summary dict.
+/// `patches` picks the patch set applied to the lock: `None` (or `True`) for
+/// the registry's default, a path or URL `str` for a patch file, `False` for
+/// none. Prints the applied patches, warnings, and failed entries to stderr.
+/// Returns an install summary dict. Its `patches` is `None` when no patch set
+/// was used, else `{applied, failed, warnings}`; a registry default that
+/// couldn't be used shows up as a warning.
 #[pyfunction]
-#[pyo3(signature = (env, registry, prefix, *, platform = None, python = None, variant = None, label = "latest", link_scripts = false, activation_script = true))]
+#[pyo3(signature = (env, registry, prefix, *, platform = None, python = None, variant = None, label = "latest", link_scripts = false, activation_script = true, patches = None))]
 #[allow(clippy::too_many_arguments)]
 fn create<'py>(
     py: Python<'py>,
@@ -292,7 +382,9 @@ fn create<'py>(
     label: &str,
     link_scripts: bool,
     activation_script: bool,
+    patches: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let choice = patch_choice(patches)?;
     let registry = Registry::new(SpecStore::new(), registry);
     let coords = coordinates(env, platform, python, variant);
     let label = Label::parse(label);
@@ -305,10 +397,99 @@ fn create<'py>(
             &prefix,
             install::LinkScripts::from(link_scripts),
             activation_script,
+            &choice,
         ),
     )?
     .map_err(err)?;
+    print_patch_report(&summary);
     summary_dict(py, &summary)
+}
+
+/// Patch a published release or a lock file with the patch file `patches`
+/// (a path or URL), as a producer: any failed entry is an error.
+///
+/// Patch a release with `env` + `registry` (every platform of the version
+/// `label` resolves to on `platform`, narrowed by `python` and `variant`), or
+/// a lock file with `lock` (`env` defaults to its only environment). Give
+/// exactly one of `output` (one cell, one file), `output_dir` (one
+/// `<cell>.lock` per cell), or `version` (publish each cell under that version
+/// of the same registry). Prints the applied patches and warnings to stderr.
+/// Returns the written paths, or one `"<cell>@<version>"` per published cell
+/// (the cell is the environment name plus its variant and python, e.g.
+/// `"app-cpu-py3.11@1.0.1"`).
+#[pyfunction]
+#[pyo3(signature = (env = None, *, registry = None, lock = None, patches, platform = None, python = None, variant = None, label = "latest", output = None, output_dir = None, version = None))]
+#[allow(clippy::too_many_arguments)]
+fn patch(
+    py: Python<'_>,
+    env: Option<String>,
+    registry: Option<String>,
+    lock: Option<PathBuf>,
+    patches: String,
+    platform: Option<String>,
+    python: Option<String>,
+    variant: Option<String>,
+    label: &str,
+    output: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
+    version: Option<String>,
+) -> PyResult<Vec<String>> {
+    let destinations = [output.is_some(), output_dir.is_some(), version.is_some()];
+    if destinations.iter().filter(|given| **given).count() != 1 {
+        return Err(PyValueError::new_err(
+            "pass exactly one of output, output_dir, or version",
+        ));
+    }
+    let target = match (registry, lock) {
+        (Some(url), None) => PatchTarget::Release {
+            registry: Registry::new(SpecStore::new(), url),
+            environment: env
+                .ok_or_else(|| PyValueError::new_err("pass an environment name with registry"))?,
+            label: Label::parse(label),
+            platform: platform.unwrap_or_else(nepenthe_core::current_platform),
+            python,
+            variant,
+        },
+        (None, Some(path)) => {
+            if platform.is_some() || python.is_some() || variant.is_some() || version.is_some() {
+                return Err(PyValueError::new_err(
+                    "platform, python, variant, and version apply to a registry, not a lock",
+                ));
+            }
+            PatchTarget::Lock {
+                bytes: std::fs::read(&path)
+                    .map_err(|e| PyIOError::new_err(format!("{}: {e}", path.display())))?,
+                environment: env,
+            }
+        }
+        _ => {
+            return Err(PyValueError::new_err(
+                "pass exactly one of registry or lock",
+            ))
+        }
+    };
+    let file = load_patch_file(&patches).map_err(err)?;
+    let patched = block_on(py, patch_target(target, &file))?.map_err(err)?;
+    for line in patched.report().stderr_lines() {
+        eprintln!("{line}");
+    }
+    patched.ensure_applied().map_err(err)?;
+
+    if let Some(path) = output {
+        patched.write_output(&path).map_err(err)?;
+        return Ok(vec![path.display().to_string()]);
+    }
+    if let Some(dir) = output_dir {
+        let paths = patched.write_output_dir(&dir).map_err(err)?;
+        return Ok(paths.iter().map(|p| p.display().to_string()).collect());
+    }
+    let version = version.unwrap_or_default();
+    patched.publish(&version).map_err(err)?;
+    Ok(patched
+        .cells
+        .iter()
+        .map(|(stem, _)| format!("{stem}@{version}"))
+        .collect())
 }
 
 /// Download a published lock to `output` without installing it. Returns the
@@ -437,7 +618,8 @@ fn diff<'py>(
     diff_dict(py, &diff)
 }
 
-/// Report what is installed in `prefix`. Returns a status dict.
+/// Report what is installed in `prefix`. Returns a status dict; its `patches`
+/// is the prefix's patch record (`{patch_set, applied, failed}`) or `None`.
 #[pyfunction]
 fn status<'py>(py: Python<'py>, prefix: PathBuf) -> PyResult<Bound<'py, PyDict>> {
     let status = install::status(&prefix).map_err(err)?;
@@ -521,6 +703,7 @@ fn unpack<'py>(
 /// `[tool.nepenthe]` stanza. `project` defaults to `./pyproject.toml`. Set
 /// `link_scripts` to run each package's `post-link` script (off by default).
 /// Set `activation_script` to `false` to omit nepenthe's generated identity hook.
+/// Applies patches as [`create`] does, from the stanza's `patches` key.
 /// Returns an install summary dict.
 #[pyfunction]
 #[pyo3(signature = (project = None, *, link_scripts = false, activation_script = true))]
@@ -538,9 +721,11 @@ fn sync<'py>(
             &file,
             install::LinkScripts::from(link_scripts),
             activation_script,
+            &file.patch_choice(),
         ),
     )?
     .map_err(err)?;
+    print_patch_report(&summary);
     summary_dict(py, &summary)
 }
 
@@ -701,6 +886,7 @@ fn nepenthe(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(current_platform, m)?)?;
     m.add_function(wrap_pyfunction!(build, m)?)?;
     m.add_function(wrap_pyfunction!(create, m)?)?;
+    m.add_function(wrap_pyfunction!(patch, m)?)?;
     m.add_function(wrap_pyfunction!(pull, m)?)?;
     m.add_function(wrap_pyfunction!(manifest, m)?)?;
     m.add_function(wrap_pyfunction!(publish, m)?)?;

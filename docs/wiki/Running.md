@@ -60,11 +60,31 @@ nepenthe run -- python -c "import polars; print(polars.__version__)"
 The command's stdout/stderr pass through unchanged; nepenthe prints its own
 one-line summary to stderr.
 
+## Patches
+
+`run` patches the base with the registry's default [patch set](Patching) when
+it has one, before the overlay is laid on top. Set `patches` in
+`[tool.nepenthe.run]` or the `# /// nepenthe` block to apply a patch file
+instead (a path or URL), or to `false` to apply none. A relative path is taken
+relative to the directory of the config file:
+
+```toml
+[tool.nepenthe.run]
+environment = "myenv"
+registry = "file:///srv/nepenthe"
+patches = "meteorjson.resolved.yaml"   # or false
+```
+
+`--patches <path-or-url>` and `--no-patches` override the key for one run.
+`shell` takes the same two flags.
+
 ## How it works
 
-1. **Install the base.** The published lock for the coordinates is pulled and
-   installed into a content-keyed cache prefix. Runs reuse the prefix when the
-   `(base, overlay)` pair is unchanged.
+1. **Install the base.** The published lock for the coordinates is pulled,
+   [patched](#patches), and installed into a content-keyed cache prefix. Runs
+   reuse the prefix when the base, the patch set, and the overlay are
+   unchanged, so publishing a new default patch set takes effect on the next
+   run.
 1. **Install the conda overlay.** The `overlay.conda` / `--with` specs are solved with
    the base packages pinned as `==` constraints, so the overlay can only add
    packages and never change a base version, against the base environment's
