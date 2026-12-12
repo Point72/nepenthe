@@ -1,9 +1,9 @@
 [build-system]
 requires = [
     "hatchling",
-    # >=0.2.2 ships the executable artifact + shared-scripts install scheme the
+    # Needs the executable artifact + shared-scripts install scheme the
     # `nepenthe` CLI binary is packaged with (see [tool.hatch.build.hooks.hatch-rs]).
-    "hatch-rs>=0.2.2",
+    "hatch-rs>=0.6.1",
 ]
 build-backend = "hatchling.build"
 
@@ -30,6 +30,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 
 dependencies = []
@@ -41,9 +42,10 @@ develop = [
     "check-dist",
     "cibuildwheel",
     "codespell",
-    "hatch-rs",
+    "hatch-rs>=0.6.1",
     "hatchling",
     "mdformat",
+    "mdformat-myst",
     "mdformat-tables>=1",
     "pytest",
     "pytest-cov",
@@ -125,18 +127,18 @@ skip = "*i686* *musllinux*"
 manylinux-x86_64-image = "manylinux_2_28"
 
 [tool.cibuildwheel.macos]
-environment = {PATH="$HOME/.cargo/bin:$PATH", CARGO_TERM_COLOR="always", MACOS_DEPLOYMENT_TARGET=11.0}
+environment = {PATH="$HOME/.cargo/bin:$PATH", CARGO_TERM_COLOR="always", MACOSX_DEPLOYMENT_TARGET="11.0"}
 archs = "arm64"
 
 [tool.cibuildwheel.windows]
-environment = {PATH="$UserProfile\\.cargo\bin;$PATH", CARGO_TERM_COLOR="always"}
+environment = {PATH="$UserProfile\\.cargo\\bin;$PATH", CARGO_TERM_COLOR="always"}
 skip = "*win32 *arm64"
 
 
 [tool.coverage.run]
 branch = true
 omit = [
-    "nepenthe/tests/integration/",
+    "nepenthe/tests/integration/*",
 ]
 
 [tool.coverage.report]
@@ -156,6 +158,7 @@ verbose = true
 abi3 = true
 module = "nepenthe"
 path = "."
+env = { PYO3_BUILD_EXTENSION_MODULE = "1" }
 
 # Declaring `artifacts` disables hatch-rs's implicit module-only build, so both
 # the pyo3 extension module and the CLI binary are listed explicitly.

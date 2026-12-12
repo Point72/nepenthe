@@ -1,6 +1,8 @@
 # Changes here will be overwritten by Copier
-_commit: 5ff720b
+_commit: 852fd5a
 _src_path: https://github.com/python-project-templates/base.git
+add_benchmarks: false
+add_c_abi: false
 add_docs: false
 add_extension: rust
 add_pyodide: false
@@ -11,3 +13,4 @@ project_description: Forget your environment sorrows
 project_name: nepenthe
 python_version_primary: '3.11'
 team: The nepenthe authors
+use_abi3: true

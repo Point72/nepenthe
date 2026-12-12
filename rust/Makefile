@@ -24,7 +24,7 @@ aliases:  ## create np/npb symlinks next to the built nepenthe binary (unix)
 
 .PHONY: lint lints fix format
 lint:  ## run Clippy for linting, rustfmt for autoformat checks
-	cargo clippy --all-features
+	cargo clippy --workspace --all-features
 	cargo fmt --all -- --check
 # alias
 lints: lint
@@ -36,7 +36,7 @@ format: fix
 
 .PHONY: check checks
 check:
-	cargo check --all-features
+	cargo check --workspace --all-features
 # alias
 checks: check
 
@@ -48,7 +48,7 @@ test:  ## run the tests
 tests: test
 
 coverage:
-	cargo llvm-cov nextest --lcov --output-path coverage
+	cargo llvm-cov nextest --workspace --lcov --output-path coverage
 
 .PHONY: dist publish
 dist:  ## build release artifacts (standalone binary + libraries)

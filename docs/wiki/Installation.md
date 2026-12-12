@@ -3,7 +3,7 @@
 
 ## Pre-requisites
 
-You need Python >=3.10 on your machine to install `nepenthe`.
+You need Python >=3.11 on your machine to install `nepenthe`.
 
 ## Install with `pip` (once published)
 

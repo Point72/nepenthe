@@ -28,7 +28,9 @@ updates:
       - "part: dependencies"
 
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/rust"
     schedule:
       interval: "monthly"
     cooldown:
