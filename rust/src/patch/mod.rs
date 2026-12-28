@@ -483,7 +483,7 @@ patches:
         let pr = PackageRecord::new(
             PackageName::from_str(name).unwrap(),
             VersionWithSource::from_str(version).unwrap(),
-            "h0_0".to_string(),
+            "h0_0".parse().unwrap(),
         );
         RepoDataRecord {
             package_record: pr,

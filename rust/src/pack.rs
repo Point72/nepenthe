@@ -701,9 +701,8 @@ mod tests {
     async fn real_pack_then_install_offline() {
         use crate::export::to_lockfile_string;
         use crate::solve::{solve, ChannelSettings, SolveRequest};
-        use rattler_conda_types::Platform;
 
-        let platform = Platform::current().to_string();
+        let platform = crate::current_platform();
 
         // 1) solve a tiny environment and export a lock
         let request = SolveRequest {

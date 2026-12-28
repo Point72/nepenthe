@@ -1123,7 +1123,7 @@ mod tests {
     /// variables, so an image build needs no packages or network.
     #[cfg(unix)]
     fn activation_registry(root: &Path) -> (Registry, Coordinates) {
-        let platform = rattler_conda_types::Platform::current().to_string();
+        let platform = crate::current_platform();
         let lock = format!(
             "version: 6\nplatforms:\n- name: {platform}\n  virtual-packages: []\n\
              environments:\n  research:\n    channels: []\n    packages:\n      {platform}: []\n\
@@ -1352,7 +1352,7 @@ mod tests {
     /// A lock for the current platform with no packages, so it installs offline.
     #[cfg(unix)]
     fn empty_lock() -> Vec<u8> {
-        let platform = rattler_conda_types::Platform::current();
+        let platform = rattler_conda_types::Subdir::current().expect("host platform");
         format!(
             "version: 6\nplatforms:\n- name: {platform}\n  virtual-packages: []\n\
              environments:\n  app:\n    channels: []\n    packages:\n      {platform}: []\n\
@@ -1377,7 +1377,7 @@ mod tests {
         let (apptainer, recipe) = recording_engine(&dir, "apptainer", 4);
         std::env::set_var("NEPENTHE_APPTAINER", &apptainer);
 
-        let platform = rattler_conda_types::Platform::current().to_string();
+        let platform = crate::current_platform();
         let prefix = dir.join("prefix");
         let target = ImageTarget::Sif {
             output: dir.join("app.sif"),

@@ -47,7 +47,9 @@ pub fn version() -> &'static str {
 
 /// Returns the current platform as a conda subdir string (e.g. `linux-64`).
 pub fn current_platform() -> String {
-    rattler_conda_types::Platform::current().to_string()
+    rattler_conda_types::Subdir::current()
+        .map_or("unknown", rattler_conda_types::Subdir::as_str)
+        .to_string()
 }
 
 #[cfg(test)]

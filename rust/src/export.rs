@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use rattler_conda_types::{PackageRecord, Platform, RepoDataRecord};
+use rattler_conda_types::{PackageRecord, RepoDataRecord, Subdir};
 use rattler_lock::{LockFile, LockFileBuilder, ParseCondaLockError, PlatformData, PlatformName};
 
 use crate::solve::SolveOutcome;
@@ -149,7 +149,7 @@ pub fn to_multi_platform_lockfile(
         if !seen.insert(outcome.platform.clone()) {
             return Err(ExportError::DuplicatePlatform(outcome.platform.clone()));
         }
-        let subdir = Platform::from_str(&outcome.platform)
+        let subdir = Subdir::from_str(&outcome.platform)
             .map_err(|_| ExportError::Platform(outcome.platform.clone()))?;
         let name = PlatformName::try_from(outcome.platform.as_str())
             .map_err(|_| ExportError::Platform(outcome.platform.clone()))?;
@@ -271,9 +271,9 @@ pub fn compose_lockfiles(
     }
 
     // Common platforms = the intersection of every input's platforms.
-    let mut common: Vec<Platform> = envs[0].platforms().map(|p| p.subdir()).collect();
+    let mut common: Vec<Subdir> = envs[0].platforms().map(|p| p.subdir()).collect();
     for env in &envs[1..] {
-        let here: std::collections::BTreeSet<Platform> =
+        let here: std::collections::BTreeSet<Subdir> =
             env.platforms().map(|p| p.subdir()).collect();
         common.retain(|p| here.contains(p));
     }
@@ -368,7 +368,7 @@ mod tests {
         let mut pr = PackageRecord::new(
             PackageName::from_str(name).unwrap(),
             VersionWithSource::from_str(version).unwrap(),
-            build.to_string(),
+            build.parse().unwrap(),
         );
         pr.subdir = "linux-64".to_string();
         let file_name = format!("{name}-{version}-{build}.conda");
@@ -478,7 +478,7 @@ mod tests {
         let mut pr = PackageRecord::new(
             PackageName::from_str("python").unwrap(),
             VersionWithSource::from_str("3.11.14").unwrap(),
-            "h0".to_string(),
+            "h0".parse().unwrap(),
         );
         pr.subdir = platform.to_string();
         let rec = RepoDataRecord {
@@ -517,7 +517,7 @@ mod tests {
 
         // each platform carries its own python record
         for platform in ["linux-64", "osx-arm64"] {
-            let subdir = Platform::from_str(platform).unwrap();
+            let subdir = Subdir::from_str(platform).unwrap();
             let handle = env.platforms().find(|p| p.subdir() == subdir).unwrap();
             let records = env.conda_repodata_records(handle).unwrap().unwrap();
             assert!(records
@@ -579,7 +579,7 @@ mod tests {
         .expect("composes");
 
         let env = composed.environment("combined").expect("env present");
-        let subdir = Platform::from_str("linux-64").unwrap();
+        let subdir = Subdir::from_str("linux-64").unwrap();
         let handle = env.platforms().find(|p| p.subdir() == subdir).unwrap();
         let names: std::collections::BTreeSet<String> = env
             .conda_repodata_records(handle)
@@ -656,12 +656,12 @@ mod tests {
     fn lockfile_from_records_keeps_platform_data_and_channels() {
         let osx = PlatformData {
             name: PlatformName::try_from("osx-arm64").unwrap(),
-            subdir: Platform::OsxArm64,
+            subdir: Subdir::OsxArm64,
             virtual_packages: vec!["__osx=14.0=0".to_string()],
         };
         let linux = PlatformData {
             name: PlatformName::try_from("linux-64").unwrap(),
-            subdir: Platform::Linux64,
+            subdir: Subdir::Linux64,
             virtual_packages: Vec::new(),
         };
         let records = outcome().records;

@@ -14,8 +14,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use rattler_conda_types::{
-    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, Matches, PackageName,
-    ParseStrictness, Platform, RepoDataRecord, Version,
+    package::BuildString, Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, Matches,
+    PackageName, ParseStrictness, RepoDataRecord, Subdir, Version,
 };
 use rattler_repodata_gateway::Gateway;
 use rattler_solve::{resolvo::Solver, ChannelPriority, ExcludeNewer, SolverImpl, SolverTask};
@@ -263,7 +263,7 @@ impl SolveOutcome {
             .map(|r| SolvedPackage {
                 name: r.package_record.name.as_normalized().to_string(),
                 version: r.package_record.version.as_str().to_string(),
-                build: r.package_record.build.clone(),
+                build: r.package_record.build.to_string(),
                 url: r.url.to_string(),
             })
             .collect()
@@ -334,7 +334,7 @@ impl From<rattler_solve::SolveError> for SolveError {
 /// does the right thing. Any other (custom) virtual-package name falls back to
 /// that heuristic.
 fn virtual_packages(
-    platform: Platform,
+    platform: Subdir,
     overrides: &BTreeMap<String, String>,
 ) -> Result<Vec<GenericVirtualPackage>, SolveError> {
     use rattler_virtual_packages::{Override, VirtualPackageOverrides, VirtualPackages};
@@ -392,7 +392,8 @@ fn virtual_packages(
             GenericVirtualPackage {
                 name: package_name,
                 version,
-                build_string: build,
+                // Custom overrides can contain legacy build strings outside CEP 26.
+                build_string: BuildString::new_unchecked(build),
             },
         );
     }
@@ -416,7 +417,7 @@ struct ChannelSetup {
     /// Channel URLs after alias/mirror resolution, in priority order.
     resolved_urls: Vec<String>,
     channels: Vec<Channel>,
-    platform: Platform,
+    platform: Subdir,
 }
 
 /// Resolve channel names to URLs via `settings` and parse the target platform.
@@ -440,7 +441,7 @@ fn channel_setup(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let platform = Platform::from_str(platform)
+    let platform = Subdir::from_str(platform)
         .map_err(|e| SolveError::Parse(format!("bad platform '{platform}': {e}")))?;
 
     Ok(ChannelSetup {
@@ -483,7 +484,7 @@ pub async fn query_records(
     let repodata = gateway()?
         .query(
             setup.channels,
-            [setup.platform, Platform::NoArch],
+            [setup.platform, Subdir::NoArch],
             specs.clone(),
         )
         .recursive(false)
@@ -540,7 +541,7 @@ pub async fn solve_with_locked(
         .transpose()?;
 
     let repodata = gateway()?
-        .query(channels, [platform, Platform::NoArch], specs.clone())
+        .query(channels, [platform, Subdir::NoArch], specs.clone())
         .recursive(true)
         .execute()
         .await?;
@@ -745,7 +746,8 @@ mod tests {
     fn virtual_packages_apply_cuda_override() {
         let mut overrides = BTreeMap::new();
         overrides.insert("cuda".to_string(), "12.9".to_string());
-        let vps = virtual_packages(Platform::current(), &overrides).expect("builds vpkgs");
+        let vps = virtual_packages(Subdir::current().expect("host platform"), &overrides)
+            .expect("builds vpkgs");
         let cuda = vps
             .iter()
             .find(|v| v.name.as_normalized() == "__cuda")
@@ -754,7 +756,7 @@ mod tests {
     }
 
     fn vpkg_names(platform: &str) -> Vec<String> {
-        let p = Platform::from_str(platform).expect("valid platform");
+        let p = Subdir::from_str(platform).expect("valid platform");
         virtual_packages(p, &BTreeMap::new())
             .expect("builds vpkgs")
             .iter()
@@ -801,7 +803,7 @@ mod tests {
         // linux markers stay and `__cuda` is added with the requested version.
         let mut overrides = BTreeMap::new();
         overrides.insert("cuda".to_string(), "12.0".to_string());
-        let p = Platform::from_str("linux-aarch64").expect("valid platform");
+        let p = Subdir::from_str("linux-aarch64").expect("valid platform");
         let vps = virtual_packages(p, &overrides).expect("builds vpkgs");
         let cuda = vps
             .iter()
@@ -821,7 +823,8 @@ mod tests {
         // `skylake_avx512` also parses as a conda Version — so guard it.
         let mut overrides = BTreeMap::new();
         overrides.insert("archspec".to_string(), "skylake_avx512".to_string());
-        let vps = virtual_packages(Platform::current(), &overrides).expect("builds vpkgs");
+        let vps = virtual_packages(Subdir::current().expect("host platform"), &overrides)
+            .expect("builds vpkgs");
         let archspec = vps
             .iter()
             .find(|v| v.name.as_normalized() == "__archspec")
@@ -835,7 +838,7 @@ mod tests {
         // The archspec override is respected even when cross-compiling.
         let mut overrides = BTreeMap::new();
         overrides.insert("archspec".to_string(), "zen3".to_string());
-        let p = Platform::from_str("win-64").expect("valid platform");
+        let p = Subdir::from_str("win-64").expect("valid platform");
         let vps = virtual_packages(p, &overrides).expect("builds vpkgs");
         let archspec = vps
             .iter()
@@ -855,7 +858,8 @@ mod tests {
         let mut overrides = BTreeMap::new();
         overrides.insert("__foo".to_string(), "2.5".to_string());
         overrides.insert("bar".to_string(), "needs space".to_string());
-        let vps = virtual_packages(Platform::current(), &overrides).expect("builds vpkgs");
+        let vps = virtual_packages(Subdir::current().expect("host platform"), &overrides)
+            .expect("builds vpkgs");
 
         let foo = vps
             .iter()
