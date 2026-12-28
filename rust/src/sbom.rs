@@ -110,9 +110,9 @@ pub fn to_cyclonedx(lock: &LockFile) -> Result<String, SbomError> {
                 let pr = &record.package_record;
                 let name = pr.name.as_normalized().to_string();
                 let version = pr.version.as_str().to_string();
-                let build = pr.build.clone();
+                let build = pr.build.as_str();
                 let subdir = pr.subdir.clone();
-                let purl = conda_purl(&name, &version, &build, &subdir);
+                let purl = conda_purl(&name, &version, build, &subdir);
                 if components.contains_key(&purl) {
                     continue;
                 }

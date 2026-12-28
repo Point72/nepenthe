@@ -213,7 +213,7 @@ mod tests {
     use std::str::FromStr;
 
     use rattler_conda_types::{
-        package::DistArchiveIdentifier, PackageName, PackageRecord, Platform, RepoDataRecord,
+        package::DistArchiveIdentifier, PackageName, PackageRecord, RepoDataRecord, Subdir,
         VersionWithSource,
     };
     use rattler_lock::{PlatformData, PlatformName};
@@ -249,7 +249,7 @@ mod tests {
         let mut pr = PackageRecord::new(
             PackageName::from_str("foo").unwrap(),
             VersionWithSource::from_str("1.0").unwrap(),
-            "0".to_string(),
+            "0".parse().unwrap(),
         );
         pr.subdir = "linux-64".to_string();
         let record = RepoDataRecord {
@@ -260,7 +260,7 @@ mod tests {
         };
         let platform = PlatformData {
             name: PlatformName::try_from("linux-64").unwrap(),
-            subdir: Platform::Linux64,
+            subdir: Subdir::Linux64,
             virtual_packages: Vec::new(),
         };
         crate::export::lockfile_from_records(

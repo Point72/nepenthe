@@ -17,7 +17,7 @@ use nepenthe_core::patch::{
 use nepenthe_core::registry::{content_address, Coordinates, Label, Registry};
 use nepenthe_core::solve::{ChannelSettings, SolveRequest};
 use rattler_conda_types::{
-    package::DistArchiveIdentifier, PackageName, PackageRecord, Platform, RepoDataRecord,
+    package::DistArchiveIdentifier, PackageName, PackageRecord, RepoDataRecord, Subdir,
     VersionWithSource,
 };
 use rattler_lock::{PlatformData, PlatformName};
@@ -29,7 +29,7 @@ fn rec(name: &str, version: &str, build: &str, depends: &[&str]) -> RepoDataReco
     let mut pr = PackageRecord::new(
         PackageName::from_str(name).unwrap(),
         VersionWithSource::from_str(version).unwrap(),
-        build.to_string(),
+        build.parse().unwrap(),
     );
     pr.subdir = "linux-64".to_string();
     pr.depends = depends.iter().map(|d| d.to_string()).collect();
@@ -59,7 +59,7 @@ fn base_lock() -> Vec<u8> {
     ];
     let platform = PlatformData {
         name: PlatformName::try_from("linux-64").unwrap(),
-        subdir: Platform::Linux64,
+        subdir: Subdir::Linux64,
         virtual_packages: Vec::new(),
     };
     lockfile_from_records(
@@ -418,7 +418,7 @@ async fn create_no_patches_installs_published() {
 
 /// A lock of `app` for the host platform holding `records`.
 fn host_lock(records: Vec<RepoDataRecord>) -> Vec<u8> {
-    let platform = Platform::current();
+    let platform = Subdir::current().expect("host platform");
     let data = PlatformData {
         name: PlatformName::try_from(platform.as_str()).unwrap(),
         subdir: platform,
@@ -437,7 +437,7 @@ fn host_lock(records: Vec<RepoDataRecord>) -> Vec<u8> {
 
 /// A record of `name` for the host platform whose URL nothing serves.
 fn host_rec(name: &str) -> RepoDataRecord {
-    let platform = Platform::current();
+    let platform = Subdir::current().expect("host platform");
     let mut record = rec(name, "1.0", "0", &[]);
     record.package_record.subdir = platform.to_string();
     record.url = Url::parse(&format!(
@@ -462,7 +462,7 @@ async fn registry_default_patch_set_on_install() {
         SpecStore::new(),
         format!("file://{}", root.join("registry").display()),
     );
-    let coords = Coordinates::new("app", Platform::current().to_string());
+    let coords = Coordinates::new("app", nepenthe_core::current_platform());
     registry
         .publish(
             &coords,

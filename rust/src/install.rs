@@ -17,7 +17,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use rattler_conda_types::{Platform, PrefixRecord, RepoDataRecord};
+use rattler_conda_types::{PrefixRecord, RepoDataRecord, Subdir};
 use rattler_lock::LockFile;
 use rattler_shell::activation::{ActivationVariables, Activator, PathModificationBehavior};
 use rattler_shell::shell::ShellEnum;
@@ -116,7 +116,7 @@ impl PackageId {
         Self {
             name: pr.name.as_normalized().to_string(),
             version: pr.version.as_str().to_string(),
-            build: pr.build.clone(),
+            build: pr.build.to_string(),
         }
     }
 }
@@ -134,7 +134,7 @@ pub fn lock_records(
     environment: &str,
     platform: &str,
 ) -> Result<Vec<RepoDataRecord>, InstallError> {
-    let subdir = Platform::from_str(platform)
+    let subdir = Subdir::from_str(platform)
         .map_err(|e| InstallError::Lock(format!("bad platform '{platform}': {e}")))?;
     let env = lock
         .environment(environment)
@@ -605,7 +605,7 @@ async fn install_records_into(
     link_scripts: LinkScripts,
     activation_script: bool,
 ) -> Result<InstallSummary, InstallError> {
-    let target = Platform::from_str(platform)
+    let target = Subdir::from_str(platform)
         .map_err(|e| InstallError::Lock(format!("bad platform '{platform}': {e}")))?;
     raise_open_file_limit();
     let packages = {
@@ -1072,7 +1072,7 @@ pub fn write_activation_hooks(
     platform: &str,
     activation: &crate::manifest::Activation,
 ) -> Result<(), InstallError> {
-    let is_windows = Platform::from_str(platform)
+    let is_windows = Subdir::from_str(platform)
         .map(|p| p.is_windows())
         .unwrap_or(cfg!(windows));
 
@@ -1147,7 +1147,7 @@ pub(crate) fn ensure_activation_script(
         return disable_activation_script(prefix);
     }
 
-    let is_windows = Platform::from_str(platform)
+    let is_windows = Subdir::from_str(platform)
         .map(|p| p.is_windows())
         .unwrap_or(cfg!(windows));
     let dir = prefix.join("etc").join("conda").join("activate.d");
@@ -1217,7 +1217,7 @@ pub fn activation_script(
     shell: ShellEnum,
     platform: &str,
 ) -> Result<String, InstallError> {
-    let target = Platform::from_str(platform)
+    let target = Subdir::from_str(platform)
         .map_err(|e| InstallError::Activation(format!("bad platform '{platform}': {e}")))?;
     let activator = Activator::from_path(prefix, shell, target)
         .map_err(|e| InstallError::Activation(e.to_string()))?;
@@ -1270,7 +1270,7 @@ pub fn activation_script_for(
 /// first. On Windows the conda layout exposes several `Library`/`Scripts` dirs;
 /// elsewhere it is just `<prefix>/bin`.
 pub fn prefix_path_entries(prefix: &Path, platform: &str) -> Vec<PathBuf> {
-    let is_windows = Platform::from_str(platform)
+    let is_windows = Subdir::from_str(platform)
         .map(|p| p.is_windows())
         .unwrap_or(cfg!(windows));
     if is_windows {
@@ -1290,7 +1290,7 @@ pub fn prefix_path_entries(prefix: &Path, platform: &str) -> Vec<PathBuf> {
 /// The path to the Python interpreter inside a conda `prefix` for `platform`.
 /// On Windows the interpreter sits at the prefix root; elsewhere in `bin/`.
 pub fn prefix_python(prefix: &Path, platform: &str) -> PathBuf {
-    let is_windows = Platform::from_str(platform)
+    let is_windows = Subdir::from_str(platform)
         .map(|p| p.is_windows())
         .unwrap_or(cfg!(windows));
     if is_windows {
@@ -2006,7 +2006,7 @@ mod tests {
         let mut pr = PackageRecord::new(
             PackageName::from_str("numpy").unwrap(),
             VersionWithSource::from_str("2.1.0").unwrap(),
-            "py311h0".to_string(),
+            "py311h0".parse().unwrap(),
         );
         pr.subdir = "linux-64".to_string();
         let record = RepoDataRecord {
@@ -2055,7 +2055,7 @@ mod tests {
         let mut pr = PackageRecord::new(
             PackageName::from_str("numpy").unwrap(),
             VersionWithSource::from_str("2.1.0").unwrap(),
-            "py311h0".to_string(),
+            "py311h0".parse().unwrap(),
         );
         pr.subdir = "linux-64".to_string();
         let record = RepoDataRecord {
@@ -2095,7 +2095,7 @@ mod tests {
             let mut pr = PackageRecord::new(
                 PackageName::from_str("python").unwrap(),
                 VersionWithSource::from_str("3.11.14").unwrap(),
-                build.to_string(),
+                build.parse().unwrap(),
             );
             pr.subdir = platform.to_string();
             let rec = RepoDataRecord {
@@ -2184,7 +2184,7 @@ mod tests {
         assert!(status.success());
         let bytes = std::fs::read(&archive).unwrap();
         let url = format!("file://{}", archive.display());
-        let platform = Platform::current().to_string();
+        let platform = crate::current_platform();
         let lock = format!(
             "version: 6\nplatforms:\n- name: {platform}\n  virtual-packages: []\n\
              environments:\n  tool:\n    channels: []\n    packages:\n      {platform}:\n      - conda: {url}\n\
@@ -2261,7 +2261,7 @@ mod tests {
         // 1) solve a tiny environment from public conda-forge
         let request = SolveRequest {
             channels: vec!["conda-forge".to_string()],
-            platform: Platform::current().to_string(),
+            platform: crate::current_platform(),
             specs: vec!["python 3.11.*".to_string()],
             ..Default::default()
         };
@@ -2272,7 +2272,7 @@ mod tests {
         // 2) export a lock and parse it back
         let lock_yaml = to_lockfile_string(&outcome, "app").expect("render lock");
         let lock = parse_lock(lock_yaml.as_bytes()).expect("parse lock");
-        let platform = Platform::current().to_string();
+        let platform = crate::current_platform();
 
         // 3) install into a fresh temp prefix — no conda required
         let prefix =
@@ -2318,7 +2318,7 @@ mod tests {
         use crate::solve::{solve, ChannelSettings, SolveRequest};
 
         // The host platform plus a deliberately different one (cross-compile).
-        let host = Platform::current().to_string();
+        let host = crate::current_platform();
         let foreign = if host == "osx-arm64" {
             "linux-64"
         } else {

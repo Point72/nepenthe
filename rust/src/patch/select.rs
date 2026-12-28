@@ -2,8 +2,8 @@
 //! resulting package set's dependencies are still satisfied, without a solver.
 
 use rattler_conda_types::{
-    MatchSpec, Matches, PackageName, PackageRecord, ParseStrictness, RepoDataRecord,
-    VersionWithSource,
+    package::BuildString, MatchSpec, Matches, PackageName, PackageRecord, ParseStrictness,
+    RepoDataRecord, VersionWithSource,
 };
 use std::str::FromStr;
 
@@ -43,7 +43,8 @@ pub(crate) fn parse_virtual_packages(lock_vpkgs: &[String]) -> Vec<PackageRecord
             let mut parts = s.splitn(3, '=');
             let name = PackageName::from_str(parts.next()?).ok()?;
             let version = VersionWithSource::from_str(parts.next()?).ok()?;
-            let build = parts.next().unwrap_or("0").to_string();
+            // Preserve build strings from existing locks, including pre-CEP 26 values.
+            let build = BuildString::new_unchecked(parts.next().unwrap_or("0"));
             Some(PackageRecord::new(name, version, build))
         })
         .collect()
@@ -370,7 +371,7 @@ pub(crate) mod tests {
         let mut pr = PackageRecord::new(
             PackageName::from_str(name).unwrap(),
             VersionWithSource::from_str(version).unwrap(),
-            build.to_string(),
+            build.parse().unwrap(),
         );
         pr.subdir = "linux-64".to_string();
         pr.build_number = build_number;

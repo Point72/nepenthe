@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rattler_conda_types::Platform;
 
 use crate::backend::SpecStore;
 use crate::install;
@@ -128,7 +127,7 @@ impl Coords {
     fn platform(&self) -> String {
         self.platform
             .clone()
-            .unwrap_or_else(|| Platform::current().to_string())
+            .unwrap_or_else(crate::current_platform)
     }
 
     fn coordinates(&self) -> Coordinates {
@@ -1017,7 +1016,7 @@ async fn create(args: CreateArgs) -> CliResult {
     let platform = args
         .platform
         .clone()
-        .unwrap_or_else(|| Platform::current().to_string());
+        .unwrap_or_else(crate::current_platform);
     let link_scripts = install::LinkScripts::from(args.link_scripts);
     let patches = args
         .patch_flags
@@ -1134,7 +1133,7 @@ fn export(args: ExportArgs) -> CliResult {
     let platform = args
         .platform
         .clone()
-        .unwrap_or_else(|| Platform::current().to_string());
+        .unwrap_or_else(crate::current_platform);
 
     // Source the lock from a local file or a registry release.
     let bytes = if let Some(lock_path) = &args.lock {
@@ -1187,7 +1186,7 @@ fn manifest(args: ManifestArgs) -> CliResult {
         let platform = args
             .platform
             .clone()
-            .unwrap_or_else(|| Platform::current().to_string());
+            .unwrap_or_else(crate::current_platform);
         let mut coords = Coordinates::new(env.clone(), platform);
         if let Some(py) = &args.python {
             coords = coords.with_python(py.clone());
@@ -1233,7 +1232,7 @@ fn sbom(args: SbomArgs) -> CliResult {
         let platform = args
             .platform
             .clone()
-            .unwrap_or_else(|| Platform::current().to_string());
+            .unwrap_or_else(crate::current_platform);
         let mut coords = Coordinates::new(env.clone(), platform);
         if let Some(py) = &args.python {
             coords = coords.with_python(py.clone());
@@ -1270,7 +1269,7 @@ fn license(args: LicenseArgs) -> CliResult {
         let platform = args
             .platform
             .clone()
-            .unwrap_or_else(|| Platform::current().to_string());
+            .unwrap_or_else(crate::current_platform);
         let mut coords = Coordinates::new(env.clone(), platform);
         if let Some(py) = &args.python {
             coords = coords.with_python(py.clone());
@@ -1337,7 +1336,7 @@ fn verify(args: VerifyArgs) -> CliResult {
     let platform = args
         .platform
         .clone()
-        .unwrap_or_else(|| Platform::current().to_string());
+        .unwrap_or_else(crate::current_platform);
     let mut coords = Coordinates::new(env.clone(), platform);
     if let Some(py) = &args.python {
         coords = coords.with_python(py.clone());
@@ -1405,9 +1404,7 @@ fn show(args: ShowArgs) -> CliResult {
 }
 
 fn diff(args: DiffArgs) -> CliResult {
-    let platform = args
-        .platform
-        .unwrap_or_else(|| Platform::current().to_string());
+    let platform = args.platform.unwrap_or_else(crate::current_platform);
     let bytes = std::fs::read(&args.lock)?;
     let lock = install::parse_lock(&bytes)?;
     let d = install::diff(&lock, &args.env, &platform, &args.prefix)?;
@@ -1465,9 +1462,7 @@ fn remove(args: RemoveArgs) -> CliResult {
 }
 
 fn activate(args: ActivateArgs) -> CliResult {
-    let platform = args
-        .platform
-        .unwrap_or_else(|| Platform::current().to_string());
+    let platform = args.platform.unwrap_or_else(crate::current_platform);
     let script = install::activation_script_for(&args.prefix, args.shell.as_deref(), &platform)?;
     print!("{script}");
     Ok(())
@@ -1819,7 +1814,7 @@ async fn image_build(args: ImageBuildArgs) -> CliResult {
     let platform = args
         .platform
         .clone()
-        .unwrap_or_else(|| Platform::current().to_string());
+        .unwrap_or_else(crate::current_platform);
     let mut coords = Coordinates::new(environment, platform);
     if let Some(py) = &args.python {
         coords = coords.with_python(py.clone());
@@ -2030,7 +2025,7 @@ async fn compose(args: ComposeArgs) -> CliResult {
     let platform = args
         .platform
         .clone()
-        .unwrap_or_else(|| Platform::current().to_string());
+        .unwrap_or_else(crate::current_platform);
 
     // Pull and parse each input's lock, paired with its environment name.
     let mut inputs: Vec<(rattler_lock::LockFile, String)> = Vec::with_capacity(args.envs.len());
@@ -2085,7 +2080,7 @@ async fn patch(args: PatchArgs) -> CliResult {
             platform: args
                 .platform
                 .clone()
-                .unwrap_or_else(|| Platform::current().to_string()),
+                .unwrap_or_else(crate::current_platform),
             python: args.python.clone(),
             variant: args.variant.clone(),
         },
@@ -2221,7 +2216,7 @@ fn recover_manifest_yaml(
     let registry = Registry::new(SpecStore::new(), registry_url.to_string());
     let platform = platform
         .map(str::to_string)
-        .unwrap_or_else(|| Platform::current().to_string());
+        .unwrap_or_else(crate::current_platform);
     let mut coords = Coordinates::new(env.to_string(), platform);
     if let Some(py) = python {
         coords = coords.with_python(py.to_string());

@@ -690,7 +690,7 @@ mod tests {
     use crate::patch::select::tests::rec;
     use crate::patch::{AppliedEntry, PatchBand, PatchEntry};
     use crate::registry::content_address;
-    use rattler_conda_types::{Platform, RepoDataRecord};
+    use rattler_conda_types::{RepoDataRecord, Subdir};
     use rattler_lock::{PlatformData, PlatformName};
     use std::str::FromStr;
     use url::Url;
@@ -700,7 +700,7 @@ mod tests {
     fn platform_data(subdir: &str) -> PlatformData {
         PlatformData {
             name: PlatformName::try_from(subdir).unwrap(),
-            subdir: Platform::from_str(subdir).unwrap(),
+            subdir: Subdir::from_str(subdir).unwrap(),
             virtual_packages: Vec::new(),
         }
     }
