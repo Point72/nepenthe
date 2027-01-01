@@ -20,11 +20,11 @@ name = "nepenthe"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 clap = { version = "4.5.61", features = ["derive"] }
-fsspec_rs = "0.1.1"
+fsspec_rs = "0.6.0"
 flate2 = "1.1.9"
-jiff = "0.2"
+jiff = "1.1"
 rattler_conda_types = "0.57.1"
 rattler_lock = "0.34.8"
 rattler_repodata_gateway = { version = "0.36.5", features = ["gateway"] }
@@ -37,9 +37,9 @@ serde_json = "1.0.150"
 serde_yaml = "0.9.34"
 sha2 = "0.11.0"
 hex = "0.4.3"
-toml = "0.8.23"
+toml = "1.2.3"
 url = "2.5.8"
-rattler = { version = "0.54.2", default-features = false, features = ["rustls"] }
+rattler = { version = "0.55.0", default-features = false, features = ["rustls"] }
 rattler_cache = "0.10.5"
 rattler_networking = { version = "0.34.2", default-features = false, features = ["rustls", "dirs"] }
 rattler_shell = "0.29.5"
@@ -50,7 +50,7 @@ reqwest-middleware = { package = "astral-reqwest-middleware", version = "0.5" }
 # retries only connect/timeout errors, never an HTTP status.
 reqwest-retry = { package = "astral-reqwest-retry", version = "0.9.1" }
 tar = "0.4.44"
-minijinja = "2"
+minijinja = "3"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
 
 [dev-dependencies]
